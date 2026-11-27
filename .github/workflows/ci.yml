@@ -51,6 +51,9 @@ jobs:
           raksa-iocscan version --json
           raksa-iocscan rules --format json
           raksa-iocscan verify-yara --rules examples/custom-rules.yar
+          raksa-iocscan decode-payload --text "clean smoke payload check" --fail-on low
+          printf '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>' > /tmp/clean.svg
+          raksa-iocscan inspect-document --path /tmp/clean.svg --fail-on low
           raksa-iocscan scan --path src --fail-on low --format table
           raksa-iocscan scan --path testdata/clean --fail-on low --format table
 
