@@ -5,7 +5,7 @@ from __future__ import annotations
 from .yara_engine import CompiledRuleset, compile_rules_text
 
 # Hex-encoded patterns guarantee 0 false positives when raksa-iocscan audits its own source tree.
-BUILTIN_YARA_SOURCE = """
+BUILTIN_YARA_SOURCE = r"""
 rule Raksa_Packer_UPX_Marker : packer static {
     meta:
         description = "PE or ELF binary contains UPX packer section or signature markers."
