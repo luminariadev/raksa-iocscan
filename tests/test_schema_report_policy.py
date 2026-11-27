@@ -18,12 +18,12 @@ from raksa_iocscan.schema import Finding, Report, Severity, compute_posture, rul
 from raksa_iocscan.yaml_compat import parse_yaml_or_json
 
 
-def test_rule_catalog_20_unique_and_posture_grading() -> None:
+def test_rule_catalog_25_unique_and_posture_grading() -> None:
     rules = rule_catalog()
-    assert len(rules) == 20
+    assert len(rules) == 25
     ids = {r.rule_id for r in rules}
-    assert len(ids) == 20
-    assert {"IOC-001", "IOC-101", "IOC-201", "IOC-301", "IOC-401", "IOC-501"} <= ids
+    assert len(ids) == 25
+    assert {"IOC-001", "IOC-004", "IOC-101", "IOC-201", "IOC-207", "IOC-210", "IOC-301", "IOC-401", "IOC-501"} <= ids
 
     assert compute_posture([]).score == 100
     assert compute_posture([]).grade == "A+"
@@ -77,7 +77,7 @@ def test_report_formats_and_terminal_sanitization() -> None:
 
     sarif_obj = json.loads(format_report(report, "sarif"))
     assert sarif_obj["version"] == "2.1.0"
-    assert len(sarif_obj["runs"][0]["tool"]["driver"]["rules"]) == 20
+    assert len(sarif_obj["runs"][0]["tool"]["driver"]["rules"]) == 25
     assert sarif_obj["runs"][0]["results"][0]["level"] == "error"
 
     md_out = format_report(report, "markdown")
