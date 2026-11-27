@@ -1,4 +1,4 @@
-"""Line-bounded stdio JSON-RPC 2.0 MCP server exposing 7 defensive tools."""
+"""Line-bounded stdio JSON-RPC 2.0 MCP server exposing 9 defensive tools."""
 
 from __future__ import annotations
 
@@ -8,10 +8,14 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .builtin_rules import get_builtin_ruleset
+from .deobfuscator import evaluate_deobfuscated_stages
+from .document_analyzer import inspect_document
 from .hash_engine import (
+    SUPPORTED_INTEL_PROVIDERS,
     FileHashes,
     HashEngineError,
     OnlineIntelConfig,
+    compute_fuzzy_hash,
     detect_hash_algo,
     evaluate_file_hashes,
     load_allowlist,
@@ -43,11 +47,11 @@ MAX_LINE_BYTES = 2 * 1024 * 1024
 
 
 def tool_definitions() -> list[dict[str, Any]]:
-    """Return all 7 MCP tool definitions registered by raksa-iocscan."""
+    """Return all 9 MCP tool definitions registered by raksa-iocscan."""
     return [
         {
             "name": "iocscan_list_rules",
-            "description": "List all 20 raksa-iocscan IOC-* defensive rules with severities and MITRE D3FEND IDs.",
+            "description": "List all 25 raksa-iocscan IOC-* defensive rules with severities and MITRE D3FEND IDs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -61,7 +65,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "iocscan_scan_path",
-            "description": "Run unified parallel IoC, YARA, hash reputation, static PE/ELF/Mach-O, entropy, archive, and policy scan on a file or directory.",
+            "description": "Run unified parallel IoC, YARA, hash/Imphash/fuzzy reputation, static PE/ELF/Mach-O, document, deobfuscator, archive, and policy scan on a file or directory.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -69,11 +73,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "path": {"type": "string", "description": "File or directory to scan."},
                     "workers": {"type": "integer", "description": "Parallel worker threads (default 4)."},
                     "rules_path": {"type": "string", "description": "Optional custom .yar/.yara file or directory."},
-                    "hash_db_path": {"type": "string", "description": "Optional offline hash DB path."},
+                    "hash_db_path": {"type": "string", "description": "Optional offline hash/imphash/fuzzy DB path."},
                     "allowlist_path": {"type": "string", "description": "Optional SHA-256 allowlist JSON path."},
                     "ioc_feed_path": {"type": "string", "description": "Optional STIX/JSON/CSV IoC feed path."},
                     "online": {"type": "boolean", "description": "Enable optional online hash feed lookups."},
                     "intel_url": {"type": "string", "description": "HTTPS endpoint for optional online hash lookups."},
+                    "online_provider": {"type": "string", "description": "Optional provider preset: custom, malwarebazaar, threatfox, circl-nsrl, or virustotal."},
                     "policy_path": {"type": "string", "description": "Optional .iocscan.yml policy path."},
                     "baseline_path": {"type": "string", "description": "Optional baseline fingerprint JSON path."},
                     "format": {"type": "string", "description": "Output format: json (default), sarif, table, markdown, or ndjson."},
@@ -110,6 +115,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "allowlist_path": {"type": "string", "description": "Allowlist manifest JSON path."},
                     "online": {"type": "boolean", "description": "Enable optional online hash lookup."},
                     "intel_url": {"type": "string", "description": "HTTPS endpoint for optional online lookup."},
+                    "online_provider": {"type": "string", "description": "Optional provider preset: custom, malwarebazaar, threatfox, circl-nsrl, or virustotal."},
                     "format": {"type": "string", "description": "Output format: json (default), sarif, table, markdown, or ndjson."},
                 },
                 "additionalProperties": False,
@@ -117,13 +123,40 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "iocscan_inspect_binary",
-            "description": "Inspect a file statically for PE/ELF/Mach-O headers, sections, RWX permissions, imports, Shannon entropy, masquerading, and script chains.",
+            "description": "Inspect a file statically for PE/ELF/Mach-O headers, Imphash, FastCDC fuzzy hash, sections, RWX permissions, imports, Shannon entropy, masquerading, and script chains.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
                     "path": {"type": "string", "description": "Binary or script file to inspect."},
                     "entropy_threshold": {"type": "number", "description": "Shannon entropy threshold (default 7.3)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "iocscan_decode_payload",
+            "description": "Statically decode multi-stage Base64, UTF-16LE, zlib/gzip, and hex payloads and inspect decoded stages for malicious IoCs, scripts, or YARA rules.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to decode."},
+                    "content": {"type": "string", "description": "Inline payload string to decode."},
+                    "target": {"type": "string", "description": "Logical target name for inline content."},
+                    "rules_path": {"type": "string", "description": "Optional custom .yar/.yara file or directory."},
+                    "ioc_feed_path": {"type": "string", "description": "Optional STIX/JSON/CSV IoC feed path."},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "iocscan_inspect_document",
+            "description": "Statically inspect Office OOXML (.docx/.docm/.xlsx/.pptx), PDF active objects, Windows .lnk shortcuts, HTA, and SVG smuggling payloads.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": {"type": "string", "description": "Document, PDF, LNK, HTA, or SVG file path to inspect."},
                 },
                 "additionalProperties": False,
             },
@@ -251,6 +284,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if not target:
                 return _err_text("missing required argument: path")
             fmt = str(args.get("format") or "json")
+            provider = _validate_mcp_provider(args.get("online_provider"))
             cfg = ScanConfig(
                 path=Path(target),
                 workers=int(args.get("workers") or 4),
@@ -260,6 +294,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 ioc_feed_path=Path(str(args["ioc_feed_path"])) if args.get("ioc_feed_path") else None,
                 online=bool(args.get("online", False)),
                 intel_url=str(args["intel_url"]) if args.get("intel_url") else None,
+                online_provider=provider,
                 policy_path=Path(str(args["policy_path"])) if args.get("policy_path") else None,
                 baseline_path=Path(str(args["baseline_path"])) if args.get("baseline_path") else None,
             )
@@ -270,18 +305,10 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             fmt = str(args.get("format") or "json")
             eng = str(args.get("yara_engine") or "builtin")
             if args.get("content") is not None:
-                bi = get_builtin_ruleset()
-                rules = list(bi.rules)
-                srcs = list(bi.raw_sources)
-                if args.get("rules_path"):
-                    ext_rs = load_rules_path(str(args["rules_path"]))
-                    rules.extend(ext_rs.rules)
-                    srcs.extend(ext_rs.raw_sources)
-                if args.get("rules_text"):
-                    inl_rs = compile_rules_text(str(args["rules_text"]), origin="<inline-rules>")
-                    rules.extend(inl_rs.rules)
-                    srcs.extend(inl_rs.raw_sources)
-                combined = CompiledRuleset(rules=rules, raw_sources=srcs)
+                combined = _compile_mcp_ruleset(
+                    rules_path=str(args.get("rules_path") or ""),
+                    rules_text=str(args.get("rules_text") or ""),
+                )
                 tgt = str(args.get("target") or "inline.txt")
                 hits = evaluate_yara(
                     combined,
@@ -305,11 +332,15 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         if name == "iocscan_check_hash":
             fmt = str(args.get("format") or "json")
+            provider = _validate_mcp_provider(args.get("online_provider"))
             db = load_hash_database(str(args["hash_db_path"])) if args.get("hash_db_path") else None
             allow = load_allowlist(str(args["allowlist_path"])) if args.get("allowlist_path") else None
             online_cfg = (
-                OnlineIntelConfig(intel_url=str(args["intel_url"]))
-                if args.get("online") and args.get("intel_url")
+                OnlineIntelConfig(
+                    intel_url=str(args.get("intel_url") or ""),
+                    provider=provider,
+                )
+                if args.get("online")
                 else None
             )
             if args.get("sha256"):
@@ -334,6 +365,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 allowlist_path=Path(str(args["allowlist_path"])) if args.get("allowlist_path") else None,
                 online=bool(args.get("online", False)),
                 intel_url=str(args["intel_url"]) if args.get("intel_url") else None,
+                online_provider=provider,
                 modules=frozenset({"hash"}),
             )
             report, _ = scan_path(cfg)
@@ -353,7 +385,44 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 entropy_threshold=thr,
             )
             rep = Report(findings=hits).to_dict()
-            rep["binary_metadata"] = bin_rep.to_dict()
+            bin_meta = bin_rep.to_dict()
+            bin_meta["fuzzy_hash"] = compute_fuzzy_hash(raw)
+            rep["binary_metadata"] = bin_meta
+            return _ok_text(json.dumps(rep, indent=2))
+
+        if name == "iocscan_decode_payload":
+            feed = load_ioc_feed(str(args["ioc_feed_path"])) if args.get("ioc_feed_path") else None
+            ruleset = _compile_mcp_ruleset(rules_path=str(args.get("rules_path") or "")) if args.get("rules_path") else None
+            if args.get("content") is not None:
+                raw_payload: bytes | str = str(args["content"])
+                tgt = f"inline://{normalize_target_path(str(args.get('target') or 'inline.txt'))}"
+            else:
+                target = Path(str(args.get("path") or "").strip())
+                if not target.is_file():
+                    return _err_text(f"file not found: {target}")
+                raw_payload = target.read_bytes()
+                tgt = f"file://{normalize_target_path(str(target))}"
+            stages, hits = evaluate_deobfuscated_stages(
+                raw_payload,
+                target_uri=tgt,
+                ruleset=ruleset,
+                ioc_feed=feed,
+            )
+            hits.sort(key=lambda f: (-f.severity.rank, f.rule_id, f.target, f.id))
+            rep = Report(findings=hits).to_dict()
+            rep["decoded_stages"] = [s.to_dict() for s in stages]
+            return _ok_text(json.dumps(rep, indent=2))
+
+        if name == "iocscan_inspect_document":
+            target = Path(str(args.get("path") or "").strip())
+            if not target.is_file():
+                return _err_text(f"file not found: {target}")
+            raw = target.read_bytes()
+            norm_uri = f"file://{normalize_target_path(str(target))}"
+            doc_rep, hits = inspect_document(raw, filename=target.name, target_uri=norm_uri)
+            hits.sort(key=lambda f: (-f.severity.rank, f.rule_id, f.target, f.id))
+            rep = Report(findings=hits).to_dict()
+            rep["document_metadata"] = doc_rep.to_dict()
             return _ok_text(json.dumps(rep, indent=2))
 
         if name == "iocscan_extract_iocs":
@@ -406,6 +475,28 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         OSError,
     ) as exc:
         return _err_text(str(exc))
+
+
+def _compile_mcp_ruleset(rules_path: str = "", rules_text: str = "") -> CompiledRuleset:
+    bi = get_builtin_ruleset()
+    rules = list(bi.rules)
+    srcs = list(bi.raw_sources)
+    if rules_path:
+        ext_rs = load_rules_path(rules_path)
+        rules.extend(ext_rs.rules)
+        srcs.extend(ext_rs.raw_sources)
+    if rules_text:
+        inl_rs = compile_rules_text(rules_text, origin="<inline-rules>")
+        rules.extend(inl_rs.rules)
+        srcs.extend(inl_rs.raw_sources)
+    return CompiledRuleset(rules=rules, raw_sources=srcs)
+
+
+def _validate_mcp_provider(raw: Any) -> str:
+    norm = str(raw or "custom").strip().lower() or "custom"
+    if norm not in SUPPORTED_INTEL_PROVIDERS:
+        raise ValueError(f"unsupported online_provider: {raw!r}")
+    return norm
 
 
 def _ok_text(text: str) -> dict[str, Any]:

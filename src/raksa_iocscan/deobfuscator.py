@@ -208,9 +208,10 @@ def evaluate_deobfuscated_stages(
     ruleset: CompiledRuleset | None = None,
     ioc_feed: IoCFeed | None = None,
     yara_engine: str = "builtin",
+    max_depth: int = MAX_DEOBF_DEPTH,
 ) -> tuple[list[DecodedStage], list[Finding]]:
     """Decode obfuscated layers and scan decoded stages with YARA, IoC, and script analyzers."""
-    stages = decode_payload_stages(data)
+    stages = decode_payload_stages(data, max_depth=max_depth)
     if not stages:
         return [], []
 

@@ -10,13 +10,17 @@ from pathlib import Path
 
 from .archive_scanner import ArchiveLimits, is_archive_filename, scan_archive_bytes
 from .builtin_rules import get_builtin_ruleset
+from .deobfuscator import evaluate_deobfuscated_stages
+from .document_analyzer import inspect_document, is_document_filename
 from .hash_engine import (
     AllowlistManifest,
     HashDatabase,
     OnlineIntelConfig,
     compute_bytes_hashes,
     compute_file_hashes,
+    compute_fuzzy_hash,
     evaluate_file_hashes,
+    evaluate_variant_hashes,
     load_allowlist,
     load_hash_database,
 )
@@ -63,6 +67,7 @@ class ScanConfig:
     ioc_feed_path: Path | None = None
     online: bool = False
     intel_url: str | None = None
+    online_provider: str = "custom"
     cache_dir: Path | None = None
     no_cache: bool = False
     policy_path: Path | None = None
@@ -122,7 +127,14 @@ def scan_path(config: ScanConfig) -> tuple[Report, ScanStats]:
             for hits in results:
                 all_findings.extend(hits)
 
-    kept, pol_sup = apply_policy(all_findings, res.policy)
+    deduped: list[Finding] = []
+    seen_ids: set[str] = set()
+    for item in all_findings:
+        if item.id not in seen_ids:
+            seen_ids.add(item.id)
+            deduped.append(item)
+
+    kept, pol_sup = apply_policy(deduped, res.policy)
     stats.policy_suppressed = pol_sup
 
     kept, base_sup = apply_baseline(kept, res.baseline_fps)
@@ -152,9 +164,10 @@ def _load_resources(target: Path, config: ScanConfig) -> _LoadedResources:
     ioc_feed = load_ioc_feed(config.ioc_feed_path) if config.ioc_feed_path else None
 
     online_intel: OnlineIntelConfig | None = None
-    if config.online and config.intel_url:
+    if config.online:
         online_intel = OnlineIntelConfig(
-            intel_url=config.intel_url,
+            intel_url=config.intel_url or "",
+            provider=config.online_provider,
             cache_dir=config.cache_dir,
             no_cache=config.no_cache,
         )
@@ -239,7 +252,14 @@ def _scan_single_file(
             stats.errors.append(f"{rel_path}: hash error: {exc}")
             return findings
 
-    needs_content = bool(config.modules & {"yara", "static", "ioc", "archive", "policy"})
+    needs_variant_hashes = bool(
+        "hash" in config.modules
+        and res.hash_db
+        and (res.hash_db.imphashes or res.hash_db.fuzzy_hashes)
+    )
+    needs_content = needs_variant_hashes or bool(
+        config.modules & {"yara", "static", "ioc", "archive", "policy"}
+    )
     if not needs_content:
         return findings
 
@@ -253,7 +273,12 @@ def _scan_single_file(
         stats.errors.append(f"{rel_path}: read error: {exc}")
         return findings
 
-    if "archive" in config.modules and config.scan_archives and is_archive_filename(file_path.name):
+    if (
+        "archive" in config.modules
+        and config.scan_archives
+        and is_archive_filename(file_path.name)
+        and not is_document_filename(file_path.name)
+    ):
         def _inspect_member(member_bytes: bytes, member_name: str, member_uri: str) -> list[Finding]:
             m_hits: list[Finding] = []
             if "hash" in config.modules and (res.hash_db or res.online_intel):
@@ -306,14 +331,48 @@ def _inspect_payload_bytes(
         )
 
     is_binary = _looks_binary(data[:512])
-    if "static" in config.modules:
-        _, static_hits = inspect_binary_and_heuristics(
+    wants_variant_hash = bool(
+        "hash" in config.modules
+        and res.hash_db
+        and (res.hash_db.imphashes or res.hash_db.fuzzy_hashes)
+    )
+    bin_rep = None
+    if "static" in config.modules or (wants_variant_hash and res.hash_db and res.hash_db.imphashes):
+        bin_rep, static_hits = inspect_binary_and_heuristics(
             data,
             filename=filename,
             target_uri=target_uri,
             entropy_threshold=res.entropy_threshold,
         )
-        findings.extend(static_hits)
+        if "static" in config.modules:
+            findings.extend(static_hits)
+
+    if wants_variant_hash and res.hash_db is not None:
+        imphash = bin_rep.imphash if (bin_rep is not None and res.hash_db.imphashes) else ""
+        fuzzy = compute_fuzzy_hash(data) if res.hash_db.fuzzy_hashes else ""
+        if imphash or fuzzy:
+            findings.extend(
+                evaluate_variant_hashes(
+                    imphash=imphash,
+                    fuzzy_hash=fuzzy,
+                    target_uri=target_uri,
+                    hash_db=res.hash_db,
+                )
+            )
+
+    if "static" in config.modules and _is_document_candidate(data, filename):
+        _, doc_hits = inspect_document(data, filename=filename, target_uri=target_uri)
+        findings.extend(doc_hits)
+
+    if "static" in config.modules and not is_binary:
+        _, deobf_hits = evaluate_deobfuscated_stages(
+            data,
+            target_uri=target_uri,
+            ruleset=res.ruleset if "yara" in config.modules else None,
+            ioc_feed=res.ioc_feed if "ioc" in config.modules else None,
+            yara_engine=config.yara_engine,
+        )
+        findings.extend(deobf_hits)
 
     if "ioc" in config.modules:
         findings.extend(
@@ -330,6 +389,14 @@ def _inspect_payload_bytes(
         findings.extend(evaluate_custom_rules(rel_path, target_uri, text, res.policy.custom_rules))
 
     return findings
+
+
+def _is_document_candidate(data: bytes, filename: str) -> bool:
+    return (
+        is_document_filename(filename)
+        or data.lstrip()[:5] == b"%PDF-"
+        or data[:4] == b"L\x00\x00\x00"
+    )
 
 
 def _looks_binary(head: bytes) -> bool:

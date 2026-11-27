@@ -1,19 +1,22 @@
-"""Command-line interface for raksa-iocscan (10 subcommands, Raksa Schema v1 exit codes)."""
+"""Command-line interface for raksa-iocscan (12 subcommands, Raksa Schema v1 exit codes)."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
 from typing import Sequence, TextIO
 
+from .builtin_rules import get_builtin_ruleset
+from .deobfuscator import evaluate_deobfuscated_stages
+from .document_analyzer import inspect_document
 from .hash_engine import (
+    SUPPORTED_INTEL_PROVIDERS,
     FileHashes,
     HashEngineError,
     OnlineIntelConfig,
-    compute_file_hashes,
+    compute_fuzzy_hash,
     detect_hash_algo,
     evaluate_file_hashes,
     generate_hash_manifest,
@@ -43,7 +46,13 @@ from .schema import (
     rule_catalog,
 )
 from .static_analyzer import DEFAULT_ENTROPY_THRESHOLD, inspect_binary_and_heuristics
-from .yara_engine import YaraEngineError, YaraSyntaxError, verify_rules_path
+from .yara_engine import (
+    CompiledRuleset,
+    YaraEngineError,
+    YaraSyntaxError,
+    load_rules_path,
+    verify_rules_path,
+)
 
 EXIT_OK = 0
 EXIT_ERR = 1
@@ -51,6 +60,8 @@ EXIT_BREACH = 2
 
 _COMMON_FLAGS_WITH_VALUES = frozenset({
     "--path",
+    "--text",
+    "--sha256",
     "--workers",
     "--rules",
     "--yara-engine",
@@ -58,12 +69,14 @@ _COMMON_FLAGS_WITH_VALUES = frozenset({
     "--allowlist",
     "--ioc-feed",
     "--intel-url",
+    "--online-provider",
     "--cache-dir",
     "--policy",
     "--baseline",
     "--write-baseline",
     "--entropy",
     "--max-file-mb",
+    "--max-depth",
     "--format",
     "--fail-on",
     "--output",
@@ -126,6 +139,10 @@ def run(
             return _cmd_check_hash(rest, out)
         if subcmd == "inspect-binary":
             return _cmd_inspect_binary(rest, out)
+        if subcmd == "inspect-document":
+            return _cmd_inspect_document(rest, out)
+        if subcmd == "decode-payload":
+            return _cmd_decode_payload(rest, out)
         if subcmd == "extract-iocs":
             return _cmd_extract_iocs(rest, out)
         raise _CliParserError(f"unknown subcommand: {subcmd!r}")
@@ -231,6 +248,11 @@ def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[
     parser.add_argument("--ioc-feed", default="", help="IoC threat feed (STIX 2.1/JSON/CSV/TXT)")
     parser.add_argument("--online", action="store_true", help="enable optional online hash feed queries")
     parser.add_argument("--intel-url", default="", help="HTTPS/localhost endpoint for --online hash lookups")
+    parser.add_argument(
+        "--online-provider",
+        default="custom",
+        help="custom, malwarebazaar, threatfox, circl-nsrl, or virustotal",
+    )
     parser.add_argument("--cache-dir", default="", help="disk cache directory for online intel")
     parser.add_argument("--no-cache", action="store_true", help="bypass online intel disk cache")
     parser.add_argument("--policy", default="", help="path to .iocscan.yml policy file")
@@ -245,6 +267,7 @@ def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[
     ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
     target = Path(pos or ns.path)
 
+    provider = _validate_provider(ns.online_provider)
     fail_thr = _parse_fail_on(ns.fail_on)
     cfg = ScanConfig(
         path=target,
@@ -257,6 +280,7 @@ def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[
         ioc_feed_path=Path(ns.ioc_feed) if ns.ioc_feed else None,
         online=ns.online,
         intel_url=ns.intel_url or None,
+        online_provider=provider,
         cache_dir=Path(ns.cache_dir) if ns.cache_dir else None,
         no_cache=ns.no_cache,
         policy_path=Path(ns.policy) if ns.policy else None,
@@ -283,6 +307,11 @@ def _cmd_check_hash(args: list[str], out: TextIO) -> int:
     parser.add_argument("--allowlist", default="", help="allowlist manifest JSON file")
     parser.add_argument("--online", action="store_true", help="enable online hash intel lookup")
     parser.add_argument("--intel-url", default="", help="HTTPS/localhost endpoint for online lookups")
+    parser.add_argument(
+        "--online-provider",
+        default="custom",
+        help="custom, malwarebazaar, threatfox, circl-nsrl, or virustotal",
+    )
     parser.add_argument("--cache-dir", default="", help="cache directory")
     parser.add_argument("--no-cache", action="store_true", help="bypass cache")
     parser.add_argument("--workers", type=int, default=4)
@@ -293,6 +322,7 @@ def _cmd_check_hash(args: list[str], out: TextIO) -> int:
     parser.add_argument("--output", default="")
     ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
 
+    provider = _validate_provider(ns.online_provider)
     fail_thr = _parse_fail_on(ns.fail_on)
     if ns.sha256:
         digest = ns.sha256.strip().lower()
@@ -303,10 +333,11 @@ def _cmd_check_hash(args: list[str], out: TextIO) -> int:
         online_cfg = (
             OnlineIntelConfig(
                 intel_url=ns.intel_url,
+                provider=provider,
                 cache_dir=Path(ns.cache_dir) if ns.cache_dir else None,
                 no_cache=ns.no_cache,
             )
-            if ns.online and ns.intel_url
+            if ns.online
             else None
         )
         fh = FileHashes(sha256=digest, sha1="", md5="", size=0)
@@ -331,6 +362,7 @@ def _cmd_check_hash(args: list[str], out: TextIO) -> int:
         allowlist_path=Path(ns.allowlist) if ns.allowlist else None,
         online=ns.online,
         intel_url=ns.intel_url or None,
+        online_provider=provider,
         cache_dir=Path(ns.cache_dir) if ns.cache_dir else None,
         no_cache=ns.no_cache,
         policy_path=Path(ns.policy) if ns.policy else None,
@@ -367,10 +399,12 @@ def _cmd_inspect_binary(args: list[str], out: TextIO) -> int:
             target_uri=norm_uri,
             entropy_threshold=ns.entropy if ns.entropy is not None else DEFAULT_ENTROPY_THRESHOLD,
         )
+        fuzzy = compute_fuzzy_hash(data)
         report = Report(findings=findings)
         summary_line = (
             f"[binary] type={meta.file_type} size={meta.size} entropy={meta.entropy:.4f} "
-            f"sections={len(meta.sections)} imports={len(meta.imports)} overlay={meta.overlay_size}\n"
+            f"sections={len(meta.sections)} imports={len(meta.imports)} overlay={meta.overlay_size} "
+            f"imphash={meta.imphash or 'none'} fuzzy={fuzzy or 'none'}\n"
         )
         rendered = summary_line + format_report(report, "table")
         _emit_output(rendered, ns.output, out)
@@ -386,6 +420,99 @@ def _cmd_inspect_binary(args: list[str], out: TextIO) -> int:
     )
     report, _ = scan_path(cfg)
     _emit_output(format_report(report, ns.format), ns.output, out)
+    return _gate_exit_code(report.findings, fail_thr)
+
+
+def _cmd_inspect_document(args: list[str], out: TextIO) -> int:
+    parser = _StrictParser(prog=f"{TOOL_NAME} inspect-document")
+    parser.add_argument("--path", default="", help="OOXML, PDF, LNK, HTA, or SVG file to inspect")
+    parser.add_argument("--format", default="table", help="table, json, sarif, markdown, or ndjson")
+    parser.add_argument("--fail-on", default="high")
+    parser.add_argument("--output", default="")
+    ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
+    raw_target = pos or ns.path
+    if not raw_target:
+        raise _CliParserError("inspect-document requires --path <file>")
+    target = Path(raw_target)
+    if not target.is_file():
+        raise ScanError(f"file not found: {target}")
+
+    fail_thr = _parse_fail_on(ns.fail_on)
+    data = target.read_bytes()
+    norm_uri = f"file://{normalize_target_path(str(target))}"
+    doc_rep, findings = inspect_document(data, filename=target.name, target_uri=norm_uri)
+    findings.sort(key=lambda f: (-f.severity.rank, f.rule_id, f.target, f.id))
+    report = Report(findings=findings)
+    fmt = ns.format.strip().lower()
+    if fmt == "table":
+        summary_line = (
+            f"[document] type={doc_rep.doc_type} indicators={len(doc_rep.indicators)} "
+            f"external_links={len(doc_rep.external_links)}\n"
+        )
+        rendered = summary_line + format_report(report, "table")
+    elif fmt == "json":
+        payload = report.to_dict()
+        payload["document_metadata"] = doc_rep.to_dict()
+        rendered = json.dumps(payload, indent=2) + "\n"
+    else:
+        rendered = format_report(report, fmt)
+    _emit_output(rendered, ns.output, out)
+    return _gate_exit_code(report.findings, fail_thr)
+
+
+def _cmd_decode_payload(args: list[str], out: TextIO) -> int:
+    parser = _StrictParser(prog=f"{TOOL_NAME} decode-payload")
+    parser.add_argument("--path", default="", help="file containing obfuscated payload")
+    parser.add_argument("--text", default="", help="inline payload text to decode")
+    parser.add_argument("--rules", default="", help="optional custom .yar/.yara file or directory")
+    parser.add_argument("--ioc-feed", default="", help="optional IoC feed for decoded stage checks")
+    parser.add_argument("--max-depth", type=int, default=3, help="recursive decoding depth limit (1-5)")
+    parser.add_argument("--format", default="table", help="table, json, sarif, markdown, or ndjson")
+    parser.add_argument("--fail-on", default="high")
+    parser.add_argument("--output", default="")
+    ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
+
+    if ns.max_depth < 1 or ns.max_depth > 5:
+        raise _CliParserError("--max-depth must be between 1 and 5")
+
+    fail_thr = _parse_fail_on(ns.fail_on)
+    if ns.text:
+        raw_data: bytes | str = ns.text
+        target_uri = "inline://payload"
+    else:
+        raw_target = pos or ns.path
+        if not raw_target:
+            raise _CliParserError("decode-payload requires --path <file> or --text <payload>")
+        target = Path(raw_target)
+        if not target.is_file():
+            raise ScanError(f"file not found: {target}")
+        raw_data = target.read_bytes()
+        target_uri = f"file://{normalize_target_path(str(target))}"
+
+    ruleset = _load_combined_ruleset(ns.rules) if ns.rules else None
+    feed = load_ioc_feed(ns.ioc_feed) if ns.ioc_feed else None
+    stages, findings = evaluate_deobfuscated_stages(
+        raw_data,
+        target_uri=target_uri,
+        ruleset=ruleset,
+        ioc_feed=feed,
+        max_depth=ns.max_depth,
+    )
+    findings.sort(key=lambda f: (-f.severity.rank, f.rule_id, f.target, f.id))
+    report = Report(findings=findings)
+    fmt = ns.format.strip().lower()
+    if fmt == "table":
+        lines = [f"[deobf] stages={len(stages)} target={target_uri}"]
+        for st in stages:
+            lines.append(f"  - depth={st.depth} tech={st.technique} size={len(st.decoded_bytes)} preview={st.text_preview}")
+        rendered = "\n".join(lines) + "\n" + format_report(report, "table")
+    elif fmt == "json":
+        payload = report.to_dict()
+        payload["decoded_stages"] = [s.to_dict() for s in stages]
+        rendered = json.dumps(payload, indent=2) + "\n"
+    else:
+        rendered = format_report(report, fmt)
+    _emit_output(rendered, ns.output, out)
     return _gate_exit_code(report.findings, fail_thr)
 
 
@@ -517,20 +644,41 @@ def _emit_output(text: str, output_file: str, stdout: TextIO) -> None:
         stdout.write(text)
 
 
+def _load_combined_ruleset(rules_path: str) -> CompiledRuleset:
+    bi = get_builtin_ruleset()
+    custom = load_rules_path(rules_path)
+    return CompiledRuleset(
+        rules=[*bi.rules, *custom.rules],
+        raw_sources=[*bi.raw_sources, *custom.raw_sources],
+    )
+
+
+def _validate_provider(raw: str) -> str:
+    norm = raw.strip().lower() or "custom"
+    if norm not in SUPPORTED_INTEL_PROVIDERS:
+        raise _CliParserError(
+            f"unsupported --online-provider: {raw!r} "
+            f"(expected {', '.join(SUPPORTED_INTEL_PROVIDERS)})"
+        )
+    return norm
+
+
 def _usage_text() -> str:
     return (
         f"{TOOL_NAME} v{VERSION} - Defensive Malware Defense & IoC Scanner (Layer 5)\n\n"
         "Usage:\n"
         f"  {TOOL_NAME} <subcommand> [flags]\n\n"
         "Subcommands:\n"
-        "  scan             Run unified hash, YARA, static binary/entropy, IoC, archive, and policy audit\n"
-        "  scan-yara        Scan paths using built-in and/or custom YARA rules\n"
-        "  check-hash       Verify file/directory or SHA-256 against blocklist/watchlist/allowlist/online\n"
-        "  inspect-binary   Inspect PE/ELF/Mach-O headers, entropy, masquerading, and script payloads\n"
-        "  extract-iocs     Extract IPs/domains/URLs/hashes or match STIX/JSON/CSV IoC feeds\n"
-        "  hash-manifest    Generate deterministic SHA-256 allowlist manifest JSON\n"
-        "  verify-yara      Validate .yar/.yara syntax cleanly (exit 0 valid, 1 error)\n"
-        "  rules            List all 20 built-in IOC-* rules with MITRE D3FEND mappings\n"
-        "  mcp              Launch stdio JSON-RPC 2.0 MCP server (7 tools)\n"
-        "  version          Print tool version, schema version, and Raksa layer\n"
+        "  scan              Run unified hash, Imphash/fuzzy, YARA, static, doc, deobf, IoC, archive, policy\n"
+        "  scan-yara         Scan paths using built-in and/or custom YARA rules\n"
+        "  check-hash        Verify file/dir or SHA-256 against local DB, allowlist, or online providers\n"
+        "  inspect-binary    Inspect PE/ELF/Mach-O headers, Imphash, fuzzy hash, entropy, and masquerading\n"
+        "  inspect-document  Inspect OOXML macros/templates/DDE, PDF active objects, LNK, HTA, and SVG\n"
+        "  decode-payload    Statically decode Base64/UTF-16LE/zlib/hex payload stages and scan them\n"
+        "  extract-iocs      Extract IPs/domains/URLs/hashes or match STIX/JSON/CSV IoC feeds\n"
+        "  hash-manifest     Generate deterministic SHA-256 allowlist manifest JSON\n"
+        "  verify-yara       Validate .yar/.yara syntax cleanly (exit 0 valid, 1 error)\n"
+        "  rules             List all 25 built-in IOC-* rules with MITRE D3FEND mappings\n"
+        "  mcp               Launch stdio JSON-RPC 2.0 MCP server (9 tools)\n"
+        "  version           Print tool version, schema version, and Raksa layer\n"
     )
