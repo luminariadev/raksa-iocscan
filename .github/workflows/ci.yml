@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest-matrix:
+    name: Pytest Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install zero-dep package and pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest setuptools
+          python -m pip install --no-build-isolation --no-deps -e .
+
+      - name: Run unit and E2E tests
+        run: python -m pytest -v
+
+  self-dogfood:
+    name: IOCScan Self-Dogfood & Fixture Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install raksa-iocscan cleanly
+        run: python -m pip install --no-deps .
+
+      - name: Verify CLI version, rules, and self-dogfood 100 A+
+        run: |
+          raksa-iocscan version --json
+          raksa-iocscan rules --format json
+          raksa-iocscan verify-yara --rules examples/custom-rules.yar
+          raksa-iocscan scan --path src --fail-on low --format table
+          raksa-iocscan scan --path testdata/clean --fail-on low --format table
+
+      - name: Verify suspicious fixture triggers exit 2 and valid SARIF 2.1.0
+        run: |
+          set +e
+          raksa-iocscan scan \
+            --path testdata/suspicious \
+            --rules examples/custom-rules.yar \
+            --hash-db examples/sample-ioc-feed.json \
+            --ioc-feed examples/sample-ioc-feed.json \
+            --format sarif \
+            --output /tmp/suspicious.sarif
+          rc=$?
+          set -e
+          if [ "$rc" -ne 2 ]; then
+            echo "Expected exit code 2 from suspicious fixture scan, got $rc"
+            exit 1
+          fi
+          grep -q '"version": "2.1.0"' /tmp/suspicious.sarif
+
+  docker-smoke:
+    name: Slim Non-Root Container Build & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build container image
+        run: docker build -t raksa-iocscan:ci .
+
+      - name: Verify non-root container execution
+        run: |
+          docker run --rm raksa-iocscan:ci version --json
+          docker run --rm raksa-iocscan:ci rules --format table
+          docker run --rm -v "$PWD/testdata/clean:/scan:ro" \
+            raksa-iocscan:ci scan --path /scan --fail-on low --format table
