@@ -97,6 +97,25 @@ class AllowlistManifest:
 
 
 @dataclass(slots=True)
+class AllowlistDiff:
+    """Deterministic drift comparison between an allowlist manifest and a target directory or second manifest."""
+
+    added: list[dict[str, str]] = field(default_factory=list)
+    removed: list[dict[str, str]] = field(default_factory=list)
+    modified: list[dict[str, str]] = field(default_factory=list)
+    unchanged_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "added": self.added,
+            "removed": self.removed,
+            "modified": self.modified,
+            "unchanged_count": self.unchanged_count,
+            "total_changes": len(self.added) + len(self.removed) + len(self.modified),
+        }
+
+
+@dataclass(slots=True)
 class OnlineIntelConfig:
     """Configuration for optional HTTPS/localhost hash lookup with TTL disk caching."""
 
@@ -837,6 +856,113 @@ def evaluate_variant_hashes(
             )
 
     return findings
+
+
+def diff_allowlist(
+    target: Path | str,
+    manifest_path: Path | str,
+    *,
+    target_is_manifest: bool = False,
+) -> tuple[AllowlistDiff, list[Finding]]:
+    """Compare current target files or a newer manifest against a baseline allowlist (IOC-003)."""
+    target_p = Path(target)
+    if not target_p.exists():
+        raise HashEngineError(f"path not found: {target_p}")
+
+    baseline = load_allowlist(manifest_path)
+    base_entries = dict(baseline.entries)
+
+    use_manifest = target_is_manifest
+    if not use_manifest and target_p.is_file() and target_p.suffix.lower() == ".json":
+        try:
+            probe = json.loads(target_p.read_text(encoding="utf-8"))
+            if isinstance(probe, dict) and isinstance(probe.get("files"), dict) and probe.get("algorithm") == "sha256":
+                use_manifest = True
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+    if use_manifest:
+        cur_entries = dict(load_allowlist(target_p).entries)
+    else:
+        cur_entries = dict(generate_hash_manifest(target_p)["files"])
+
+    added: list[dict[str, str]] = []
+    removed: list[dict[str, str]] = []
+    modified: list[dict[str, str]] = []
+    unchanged = 0
+    findings: list[Finding] = []
+
+    for rel in sorted(set(base_entries) | set(cur_entries)):
+        h8 = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:8]
+        if use_manifest or target_p.is_file():
+            tgt_uri = f"file://{normalize_target_path(rel if use_manifest else str(target_p))}"
+        else:
+            tgt_uri = f"file://{normalize_target_path(str(target_p / rel))}"
+
+        if rel not in base_entries:
+            cur_hex = cur_entries[rel]
+            added.append({"path": rel, "sha256": cur_hex})
+            findings.append(
+                Finding(
+                    id=f"ioc-003-add-{h8}",
+                    rule_id="IOC-003",
+                    module="hash",
+                    severity=Severity.MEDIUM,
+                    title="Unexpected file added relative to allowlist baseline",
+                    description=f"Path {rel!r} (SHA-256 {cur_hex[:12]}...) is not present in baseline manifest.",
+                    target=tgt_uri,
+                    evidence={"drift_type": "added", "rel_path": rel, "sha256": cur_hex},
+                    remediation="Verify new file provenance or regenerate the signed allowlist manifest.",
+                    mitre_d3fend="D3-AL",
+                )
+            )
+        elif rel not in cur_entries:
+            exp_hex = base_entries[rel]
+            removed.append({"path": rel, "expected_sha256": exp_hex})
+            findings.append(
+                Finding(
+                    id=f"ioc-003-rem-{h8}",
+                    rule_id="IOC-003",
+                    module="hash",
+                    severity=Severity.LOW,
+                    title="Allowlisted file removed or missing from target",
+                    description=f"Expected baseline path {rel!r} (SHA-256 {exp_hex[:12]}...) was not found in target.",
+                    target=tgt_uri,
+                    evidence={"drift_type": "removed", "rel_path": rel, "expected_sha256": exp_hex},
+                    remediation="Confirm whether deletion was authorized or restore the missing artifact.",
+                    mitre_d3fend="D3-AL",
+                )
+            )
+        elif base_entries[rel] != cur_entries[rel]:
+            exp_hex = base_entries[rel]
+            cur_hex = cur_entries[rel]
+            modified.append({"path": rel, "expected_sha256": exp_hex, "actual_sha256": cur_hex})
+            findings.append(
+                Finding(
+                    id=f"ioc-003-mod-{h8}",
+                    rule_id="IOC-003",
+                    module="hash",
+                    severity=Severity.MEDIUM,
+                    title="Allowlisted file digest modified since baseline",
+                    description=f"Path {rel!r} SHA-256 changed from {exp_hex[:12]}... to {cur_hex[:12]}...",
+                    target=tgt_uri,
+                    evidence={
+                        "drift_type": "modified",
+                        "rel_path": rel,
+                        "expected_sha256": exp_hex,
+                        "actual_sha256": cur_hex,
+                    },
+                    remediation="Investigate unexpected file modification and validate binary integrity.",
+                    mitre_d3fend="D3-AL",
+                )
+            )
+        else:
+            unchanged += 1
+
+    return (
+        AllowlistDiff(added=added, removed=removed, modified=modified, unchanged_count=unchanged),
+        findings,
+    )
 
 
 def _safe_severity(raw: str, default: Severity) -> Severity:
