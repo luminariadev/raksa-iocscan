@@ -60,6 +60,36 @@ _ELF_SUSPICIOUS_APIS = frozenset({
     "process_vm_writev",
 })
 
+_PKCS7_SIGNED_DATA_OID = "1.2.840.113549.1.7.2"
+_DIGEST_OIDS: dict[str, str] = {
+    "1.2.840.113549.2.5": "MD5",
+    "1.3.14.3.2.26": "SHA-1",
+    "2.16.840.1.101.3.4.2.1": "SHA-256",
+    "2.16.840.1.101.3.4.2.2": "SHA-384",
+    "2.16.840.1.101.3.4.2.3": "SHA-512",
+}
+_TIMESTAMP_OIDS = frozenset({
+    "1.2.840.113549.1.9.6",
+    "1.2.840.113549.1.9.16.2.14",
+    "1.3.6.1.4.1.311.3.3.1",
+    "1.3.6.1.5.5.7.16.1",
+})
+_RDN_OIDS: dict[str, str] = {
+    "2.5.4.3": "cn",
+    "2.5.4.10": "org",
+    "2.5.4.6": "country",
+}
+_MACHO_CPU_NAMES: dict[int, str] = {
+    7: "x86",
+    12: "arm",
+    18: "ppc",
+    0x01000007: "x86_64",
+    0x0100000C: "arm64",
+    0x0200000C: "arm64_32",
+    0x01000012: "ppc64",
+}
+_SUSPICIOUS_DYLIB_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/users/shared/")
+
 # Script heuristics assembled from split literals so source self-scans remain clean.
 _SCRIPT_CHAINS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -137,6 +167,8 @@ class BinaryReport:
     imports: list[str] = field(default_factory=list)
     imphash: str = ""
     hardening: dict[str, Any] = field(default_factory=dict)
+    authenticode: dict[str, Any] = field(default_factory=dict)
+    fat_slices: list[dict[str, Any]] = field(default_factory=list)
     overlay_size: int = 0
     compile_timestamp: int | None = None
 
@@ -149,6 +181,8 @@ class BinaryReport:
             "imports": self.imports[:64],
             "imphash": self.imphash,
             "hardening": self.hardening,
+            "authenticode": self.authenticode,
+            "fat_slices": self.fat_slices,
             "overlay_size": self.overlay_size,
             "compile_timestamp": self.compile_timestamp,
         }
@@ -201,9 +235,13 @@ def detect_magic(data: bytes) -> str:
             b"\xcf\xfa\xed\xfe",
         ):
             return "macho"
-        if data[:4] == b"\xca\xfe\xba\xbe" and len(data) >= 8:
+        if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and len(data) >= 8:
             # Distinguish Fat Mach-O from Java .class bytecode by reasonable nfat_arch count.
             nfat = struct.unpack(">I", data[4:8])[0]
+            if 1 <= nfat <= 16:
+                return "macho"
+        if data[:4] in (b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca") and len(data) >= 8:
+            nfat = struct.unpack("<I", data[4:8])[0]
             if 1 <= nfat <= 16:
                 return "macho"
         if data[:4] == b"PK\x03\x04" or data[:4] == b"PK\x05\x06":
@@ -340,6 +378,7 @@ def _analyze_pe(data: bytes, report: BinaryReport, target_uri: str, t_hash: str)
     is_pe32 = opt_magic == 0x10B
     dll_chars = 0
     import_rva = 0
+    security_off = 0
     security_size = 0
 
     if is_pe32 and opt_off + 96 <= len(data):
@@ -349,7 +388,7 @@ def _analyze_pe(data: bytes, report: BinaryReport, target_uri: str, t_hash: str)
         if num_dd >= 2 and dd_off + 16 <= len(data):
             import_rva, _ = struct.unpack("<II", data[dd_off + 8 : dd_off + 16])
         if num_dd >= 5 and dd_off + 40 <= len(data):
-            _, security_size = struct.unpack("<II", data[dd_off + 32 : dd_off + 40])
+            security_off, security_size = struct.unpack("<II", data[dd_off + 32 : dd_off + 40])
     elif is_pe32_plus and opt_off + 112 <= len(data):
         dll_chars = struct.unpack("<H", data[opt_off + 70 : opt_off + 72])[0]
         num_dd = min(struct.unpack("<I", data[opt_off + 108 : opt_off + 112])[0], 16)
@@ -357,7 +396,10 @@ def _analyze_pe(data: bytes, report: BinaryReport, target_uri: str, t_hash: str)
         if num_dd >= 2 and dd_off + 16 <= len(data):
             import_rva, _ = struct.unpack("<II", data[dd_off + 8 : dd_off + 16])
         if num_dd >= 5 and dd_off + 40 <= len(data):
-            _, security_size = struct.unpack("<II", data[dd_off + 32 : dd_off + 40])
+            security_off, security_size = struct.unpack("<II", data[dd_off + 32 : dd_off + 40])
+
+    auth_info, auth_anomalies = _parse_pe_authenticode(data, security_off, security_size)
+    report.authenticode = auth_info
 
     has_aslr = bool(dll_chars & 0x0040)
     has_nx = bool(dll_chars & 0x0100)
@@ -367,6 +409,7 @@ def _analyze_pe(data: bytes, report: BinaryReport, target_uri: str, t_hash: str)
         "aslr": has_aslr,
         "dep_nx": has_nx,
         "signed_security_dir": security_size > 0,
+        "authenticode_valid_structure": bool(auth_info.get("valid_structure", False)),
     }
 
     sec_table_off = opt_off + opt_size
@@ -465,8 +508,29 @@ def _analyze_pe(data: bytes, report: BinaryReport, target_uri: str, t_hash: str)
             )
         )
 
+    if auth_anomalies:
+        findings.append(
+            Finding(
+                id=f"ioc-211-pe-{t_hash}",
+                rule_id="IOC-211",
+                module="static",
+                severity=Severity.MEDIUM,
+                title="PE Authenticode signature anomaly detected",
+                description=(
+                    f"PE security directory / PKCS#7 Authenticode check flagged: {', '.join(auth_anomalies)}."
+                ),
+                target=target_uri,
+                evidence={"authenticode": auth_info, "anomalies": auth_anomalies},
+                remediation="Verify code-signing certificate chain, regenerate SHA-256 Authenticode signature, or quarantine tampered binary.",
+                mitre_d3fend="D3-BA",
+            )
+        )
+
     # Check timestamp anomaly, missing DEP+ASLR, and large overlay
-    overlay_size = max(0, len(data) - max_raw_end)
+    effective_raw_end = max_raw_end
+    if auth_info.get("valid_structure") and security_off >= max_raw_end and security_off + security_size <= len(data):
+        effective_raw_end = max(max_raw_end, security_off + security_size)
+    overlay_size = max(0, len(data) - effective_raw_end)
     report.overlay_size = overlay_size
     now_ts = int(time.time())
     anomalies: list[str] = []
@@ -725,27 +789,288 @@ def _analyze_elf(data: bytes, report: BinaryReport, target_uri: str, t_hash: str
     return findings
 
 
+def _parse_pe_authenticode(data: bytes, sec_off: int, sec_size: int) -> tuple[dict[str, Any], list[str]]:
+    """Verify WIN_CERTIFICATE bounds and walk ASN.1 DER PKCS#7 SignedData cleanly."""
+    if sec_off == 0 and sec_size == 0:
+        return {"present": False}, []
+
+    anomalies: list[str] = []
+    if sec_off < 64 or sec_size < 8 or sec_off + sec_size > len(data):
+        anomalies.append("truncated_security_directory")
+        return {"present": True, "valid_structure": False, "anomalies": anomalies}, anomalies
+
+    dw_len, w_rev, w_cert_type = struct.unpack("<IHH", data[sec_off : sec_off + 8])
+    if dw_len < 8 or dw_len > sec_size or sec_off + dw_len > len(data):
+        anomalies.append("truncated_win_certificate")
+        return {
+            "present": True,
+            "valid_structure": False,
+            "revision": hex(w_rev),
+            "cert_type": w_cert_type,
+            "dw_length": dw_len,
+            "anomalies": anomalies,
+        }, anomalies
+
+    if w_cert_type != 0x0002:
+        anomalies.append(f"unsupported_cert_type({hex(w_cert_type)})")
+        return {
+            "present": True,
+            "valid_structure": False,
+            "revision": hex(w_rev),
+            "cert_type": w_cert_type,
+            "dw_length": dw_len,
+            "anomalies": anomalies,
+        }, anomalies
+
+    pkcs7 = data[sec_off + 8 : sec_off + dw_len]
+    ok_der, oids, rdns = _walk_asn1_der(pkcs7)
+    if not ok_der:
+        anomalies.append("malformed_pkcs7_der")
+    if _PKCS7_SIGNED_DATA_OID not in oids:
+        anomalies.append("missing_pkcs7_signed_data_oid")
+
+    digests = sorted({_DIGEST_OIDS[oid] for oid in oids if oid in _DIGEST_OIDS})
+    if "MD5" in digests and "SHA-256" not in digests:
+        anomalies.append("weak_md5_authenticode_digest")
+
+    has_ts = any(oid in _TIMESTAMP_OIDS for oid in oids)
+    info = {
+        "present": True,
+        "valid_structure": len(anomalies) == 0,
+        "revision": hex(w_rev),
+        "cert_type": w_cert_type,
+        "dw_length": dw_len,
+        "digest_algorithms": digests,
+        "has_timestamp": has_ts,
+        "signer_cn": rdns.get("cn", ""),
+        "signer_org": rdns.get("org", ""),
+        "signer_country": rdns.get("country", ""),
+        "anomalies": anomalies,
+    }
+    return info, anomalies
+
+
+def _read_der_tlv(blob: bytes, pos: int, limit: int) -> tuple[int, int, int, int] | None:
+    if pos + 2 > limit:
+        return None
+    tag = blob[pos]
+    first_len = blob[pos + 1]
+    idx = pos + 2
+    if first_len < 0x80:
+        length = first_len
+    elif first_len in (0x81, 0x82, 0x83, 0x84):
+        n_bytes = first_len & 0x7F
+        if idx + n_bytes > limit:
+            return None
+        length = int.from_bytes(blob[idx : idx + n_bytes], "big")
+        idx += n_bytes
+    else:
+        return None
+    val_end = idx + length
+    if val_end > limit:
+        return None
+    return tag, idx, val_end, val_end
+
+
+def _decode_asn1_oid(raw: bytes) -> str:
+    if not raw:
+        return ""
+    parts = [raw[0] // 40, raw[0] % 40]
+    val = 0
+    for byte in raw[1:]:
+        val = (val << 7) | (byte & 0x7F)
+        if not (byte & 0x80):
+            parts.append(val)
+            val = 0
+    if raw[-1] & 0x80:
+        return ""
+    return ".".join(str(p) for p in parts)
+
+
+def _decode_asn1_string(tag: int, raw: bytes) -> str:
+    if tag == 0x1E:
+        return raw.decode("utf-16be", errors="ignore").strip()
+    return raw.decode("utf-8", errors="ignore").strip()
+
+
+def _walk_asn1_der(blob: bytes) -> tuple[bool, set[str], dict[str, str]]:
+    oids: set[str] = set()
+    rdns: dict[str, str] = {}
+    root = _read_der_tlv(blob, 0, len(blob))
+    if root is None or root[0] != 0x30:
+        return False, oids, rdns
+
+    trailing = blob[root[3] :]
+    if len(trailing) > 7 or any(b != 0 for b in trailing):
+        return False, oids, rdns
+
+    stack: list[tuple[int, int, int]] = [(root[1], root[2], 1)]
+    nodes = 0
+    while stack:
+        cur, limit, depth = stack.pop()
+        if depth > 24:
+            return False, oids, rdns
+        children: list[tuple[int, int, int]] = []
+        while cur < limit:
+            nodes += 1
+            if nodes > 2048:
+                break
+            tlv = _read_der_tlv(blob, cur, limit)
+            if tlv is None:
+                return False, oids, rdns
+            tag, v_start, v_end, nxt = tlv
+            children.append((tag, v_start, v_end))
+            if tag == 0x06:
+                oid = _decode_asn1_oid(blob[v_start:v_end])
+                if not oid:
+                    return False, oids, rdns
+                oids.add(oid)
+            elif (tag & 0x20) != 0:
+                stack.append((v_start, v_end, depth + 1))
+            cur = nxt
+        if len(children) == 2 and children[0][0] == 0x06 and children[1][0] in (0x0C, 0x13, 0x14, 0x16, 0x1E):
+            attr_oid = _decode_asn1_oid(blob[children[0][1] : children[0][2]])
+            rdn_key = _RDN_OIDS.get(attr_oid)
+            if rdn_key and rdn_key not in rdns:
+                rdns[rdn_key] = _decode_asn1_string(children[1][0], blob[children[1][1] : children[1][2]])[:120]
+
+    return True, oids, rdns
+
+
 def _analyze_macho(data: bytes, report: BinaryReport, target_uri: str, t_hash: str) -> list[Finding]:
+    magic = data[:4]
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
+        return _analyze_fat_macho(data, report, target_uri, t_hash)
+    return _analyze_single_macho_report(data, report, target_uri, t_hash)
+
+
+def _analyze_fat_macho(data: bytes, report: BinaryReport, target_uri: str, t_hash: str) -> list[Finding]:
     findings: list[Finding] = []
-    if len(data) < 28:
+    if len(data) < 8:
         return findings
+
+    magic = data[:4]
+    endian = ">" if magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") else "<"
+    is_fat64 = magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+    nfat = min(struct.unpack(f"{endian}I", data[4:8])[0], 16)
+    entry_size = 32 if is_fat64 else 20
+
+    rwx_all: list[str] = []
+    high_ent_all: list[str] = []
+    sig_anomalies: list[str] = []
+    seen_dylibs: list[str] = []
+    seen_dylib_set: set[str] = set()
+
+    for idx in range(nfat):
+        off = 8 + idx * entry_size
+        if off + entry_size > len(data):
+            sig_anomalies.append(f"truncated_fat_header_slot_{idx}")
+            break
+        if is_fat64:
+            cpu_type, _, slice_off, slice_size, _, _ = struct.unpack(f"{endian}IIQQII", data[off : off + 32])
+        else:
+            cpu_type, _, slice_off, slice_size, _ = struct.unpack(f"{endian}IIIII", data[off : off + 20])
+        arch_name = _MACHO_CPU_NAMES.get(cpu_type, hex(cpu_type))
+        if slice_size == 0 or slice_off + slice_size > len(data):
+            sig_anomalies.append(f"truncated_fat_slice:{arch_name}")
+            continue
+
+        slice_bytes = data[slice_off : slice_off + slice_size]
+        s_meta = _inspect_thin_macho_slice(slice_bytes, report_sections=report.sections)
+        report.fat_slices.append(
+            {
+                "cpu_type": hex(cpu_type),
+                "arch": s_meta.get("arch") or arch_name,
+                "offset": slice_off,
+                "size": slice_size,
+                "has_code_signature": s_meta["has_code_signature"],
+                "dylibs": s_meta["dylibs"][:32],
+                "rwx_segments": s_meta["rwx_segments"],
+            }
+        )
+        rwx_all.extend(f"{arch_name}:{seg}" for seg in s_meta["rwx_segments"])
+        high_ent_all.extend(f"{arch_name}:{seg}" for seg in s_meta["high_ent_segments"])
+        sig_anomalies.extend(f"{arch_name}:{anom}" for anom in s_meta["sig_anomalies"])
+        for dl in s_meta["dylibs"]:
+            if dl not in seen_dylib_set:
+                seen_dylib_set.add(dl)
+                seen_dylibs.append(dl)
+
+    if len(report.fat_slices) >= 2:
+        sig_states = {bool(s["has_code_signature"]) for s in report.fat_slices}
+        if len(sig_states) > 1:
+            sig_anomalies.append("mixed_signed_unsigned_slices")
+
+    report.imports = seen_dylibs[:64]
+    report.hardening = {
+        "macho_format": "Universal Fat Mach-O64" if is_fat64 else "Universal Fat Mach-O",
+        "slice_count": len(report.fat_slices),
+        "rwx_count": len(rwx_all),
+        "code_signed": bool(report.fat_slices) and all(s["has_code_signature"] for s in report.fat_slices),
+    }
+    _append_macho_findings(findings, report, target_uri, t_hash, rwx_all, high_ent_all, sig_anomalies)
+    return findings
+
+
+def _analyze_single_macho_report(data: bytes, report: BinaryReport, target_uri: str, t_hash: str) -> list[Finding]:
+    findings: list[Finding] = []
+    meta = _inspect_thin_macho_slice(data, report_sections=report.sections)
+    if not meta["valid"]:
+        return findings
+    report.imports = meta["dylibs"][:64]
+    report.hardening = {
+        "macho_format": meta["format"],
+        "arch": meta["arch"],
+        "rwx_count": len(meta["rwx_segments"]),
+        "code_signed": meta["has_code_signature"],
+        "dylib_count": len(meta["dylibs"]),
+    }
+    _append_macho_findings(
+        findings,
+        report,
+        target_uri,
+        t_hash,
+        meta["rwx_segments"],
+        meta["high_ent_segments"],
+        meta["sig_anomalies"],
+    )
+    return findings
+
+
+def _inspect_thin_macho_slice(data: bytes, *, report_sections: list[BinarySectionInfo]) -> dict[str, Any]:
+    if len(data) < 28 or data[:4] not in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"):
+        return {
+            "valid": False,
+            "format": "unknown",
+            "arch": "unknown",
+            "rwx_segments": [],
+            "high_ent_segments": [],
+            "dylibs": [],
+            "has_code_signature": False,
+            "sig_anomalies": [],
+        }
 
     magic = data[:4]
     endian = "<" if magic in (b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe") else ">"
     is_64 = magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
     hdr_size = 32 if is_64 else 28
     if len(data) < hdr_size:
-        return findings
+        return {"valid": False, "format": "unknown", "arch": "unknown", "rwx_segments": [], "high_ent_segments": [], "dylibs": [], "has_code_signature": False, "sig_anomalies": []}
 
     if is_64:
-        _, _, _, _, ncmds, _, _, _ = struct.unpack(f"{endian}IIIIIIII", data[:32])
+        _, cpu_type, _, _, ncmds, _, _, _ = struct.unpack(f"{endian}IIIIIIII", data[:32])
     else:
-        _, _, _, _, ncmds, _, _ = struct.unpack(f"{endian}IIIIIII", data[:28])
+        _, cpu_type, _, _, ncmds, _, _ = struct.unpack(f"{endian}IIIIIII", data[:28])
 
     off = hdr_size
     rwx_segs: list[str] = []
     high_ent_segs: list[str] = []
-    for _ in range(min(ncmds, 128)):
+    dylibs: list[str] = []
+    seen_dl: set[str] = set()
+    has_sig = False
+    sig_anomalies: list[str] = []
+
+    for _ in range(min(ncmds, 256)):
         if off + 8 > len(data):
             break
         cmd, cmdsize = struct.unpack(f"{endian}II", data[off : off + 8])
@@ -756,16 +1081,52 @@ def _analyze_macho(data: bytes, report: BinaryReport, target_uri: str, t_hash: s
             _, vmsize, fileoff, filesize, maxprot, initprot = struct.unpack(
                 f"{endian}QQQQII", data[off + 24 : off + 64]
             )
-            _record_macho_segment(data, report, segname, vmsize, fileoff, filesize, initprot, maxprot, rwx_segs, high_ent_segs)
+            _record_macho_segment(data, report_sections, segname, vmsize, fileoff, filesize, initprot, maxprot, rwx_segs, high_ent_segs)
         elif cmd == 0x01 and cmdsize >= 48:  # LC_SEGMENT
             segname = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", errors="replace")
             _, vmsize, fileoff, filesize, maxprot, initprot = struct.unpack(
                 f"{endian}IIIIII", data[off + 24 : off + 48]
             )
-            _record_macho_segment(data, report, segname, vmsize, fileoff, filesize, initprot, maxprot, rwx_segs, high_ent_segs)
+            _record_macho_segment(data, report_sections, segname, vmsize, fileoff, filesize, initprot, maxprot, rwx_segs, high_ent_segs)
+        elif cmd in (0x0C, 0x80000018, 0x8000001F, 0x18, 0x1F) and cmdsize >= 24:
+            name_off = struct.unpack(f"{endian}I", data[off + 8 : off + 12])[0]
+            if 24 <= name_off < cmdsize:
+                dl_path = _read_cstr(data, off + name_off, max_len=min(256, cmdsize - name_off))
+                if dl_path and dl_path not in seen_dl:
+                    seen_dl.add(dl_path)
+                    dylibs.append(dl_path)
+                    low_dl = dl_path.lower()
+                    if low_dl.startswith(_SUSPICIOUS_DYLIB_PREFIXES):
+                        sig_anomalies.append(f"suspicious_dylib_path:{dl_path}")
+        elif cmd == 0x1D and cmdsize >= 16:  # LC_CODE_SIGNATURE
+            dataoff, datasize = struct.unpack(f"{endian}II", data[off + 8 : off + 16])
+            if datasize == 0 or dataoff == 0 or dataoff + datasize > len(data):
+                sig_anomalies.append("truncated_code_signature")
+            else:
+                has_sig = True
         off += cmdsize
 
-    report.hardening = {"macho_format": "Mach-O64" if is_64 else "Mach-O32", "rwx_count": len(rwx_segs)}
+    return {
+        "valid": True,
+        "format": "Mach-O64" if is_64 else "Mach-O32",
+        "arch": _MACHO_CPU_NAMES.get(cpu_type, hex(cpu_type)),
+        "rwx_segments": rwx_segs,
+        "high_ent_segments": high_ent_segs,
+        "dylibs": dylibs,
+        "has_code_signature": has_sig,
+        "sig_anomalies": sig_anomalies,
+    }
+
+
+def _append_macho_findings(
+    findings: list[Finding],
+    report: BinaryReport,
+    target_uri: str,
+    t_hash: str,
+    rwx_segs: list[str],
+    high_ent_segs: list[str],
+    sig_anomalies: list[str],
+) -> None:
     if high_ent_segs:
         findings.append(
             Finding(
@@ -796,12 +1157,26 @@ def _analyze_macho(data: bytes, report: BinaryReport, target_uri: str, t_hash: s
                 mitre_d3fend="D3-BA",
             )
         )
-    return findings
+    if sig_anomalies:
+        findings.append(
+            Finding(
+                id=f"ioc-211-macho-{t_hash}",
+                rule_id="IOC-211",
+                module="static",
+                severity=Severity.MEDIUM,
+                title="Mach-O slice code-signature or dylib integrity anomaly",
+                description=f"Mach-O inspection flagged: {', '.join(sig_anomalies)}.",
+                target=target_uri,
+                evidence={"anomalies": sig_anomalies, "fat_slices": report.fat_slices, "hardening": report.hardening},
+                remediation="Verify uniform Mach-O code signatures across all slices and remove untrusted temporary dylib references.",
+                mitre_d3fend="D3-BA",
+            )
+        )
 
 
 def _record_macho_segment(
     data: bytes,
-    report: BinaryReport,
+    sections_out: list[BinarySectionInfo],
     segname: str,
     vmsize: int,
     fileoff: int,
@@ -823,7 +1198,7 @@ def _record_macho_segment(
         writable=bool(initprot & 2),
         executable=bool(initprot & 4),
     )
-    report.sections.append(sec_info)
+    sections_out.append(sec_info)
     if is_rwx:
         rwx_segs.append(sec_info.name)
     if len(seg_bytes) >= 512 and ent >= SECTION_ENTROPY_THRESHOLD:

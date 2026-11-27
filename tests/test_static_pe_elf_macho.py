@@ -177,3 +177,150 @@ def test_entropy_extension_skip_scripts_and_own_source_zero_fp() -> None:
             target_uri=f"file://{py_file.name}",
         )
         assert hits == [], f"Unexpected static finding in {py_file.name}: {hits}"
+
+
+def _der_tlv(tag: int, val: bytes) -> bytes:
+    n = len(val)
+    if n < 0x80:
+        len_b = bytes([n])
+    elif n < 0x100:
+        len_b = bytes([0x81, n])
+    else:
+        len_b = bytes([0x82]) + n.to_bytes(2, "big")
+    return bytes([tag]) + len_b + val
+
+
+def _der_oid(oid: str) -> bytes:
+    nums = [int(x) for x in oid.split(".")]
+    out = bytearray([nums[0] * 40 + nums[1]])
+    for num in nums[2:]:
+        if num == 0:
+            out.append(0)
+            continue
+        chunks = []
+        v = num
+        while v:
+            chunks.append(v & 0x7F)
+            v >>= 7
+        for idx, part in enumerate(reversed(chunks)):
+            out.append(part | (0x80 if idx < len(chunks) - 1 else 0))
+    return _der_tlv(0x06, bytes(out))
+
+
+def _build_synthetic_pkcs7(*, include_signed_data: bool = True, digest_oid: str = "2.16.840.1.101.3.4.2.1") -> bytes:
+    rdn_cn = _der_tlv(0x30, _der_oid("2.5.4.3") + _der_tlv(0x0C, b"Raksa Test Publisher"))
+    rdn_org = _der_tlv(0x30, _der_oid("2.5.4.10") + _der_tlv(0x0C, b"Raksa Lab"))
+    rdn_seq = _der_tlv(0x30, _der_tlv(0x31, rdn_cn) + _der_tlv(0x31, rdn_org))
+    digest_alg = _der_tlv(0x30, _der_oid(digest_oid))
+    ts_attr = _der_tlv(0x30, _der_oid("1.2.840.113549.1.9.6"))
+    inner = digest_alg + rdn_seq + ts_attr
+    if include_signed_data:
+        return _der_tlv(0x30, _der_oid("1.2.840.113549.1.7.2") + _der_tlv(0xA0, _der_tlv(0x30, inner)))
+    return _der_tlv(0x30, inner)
+
+
+def _attach_win_cert(pe_bytes: bytes, pkcs7: bytes, *, cert_type: int = 0x0002, truncate_bytes: int = 0) -> bytes:
+    padded_len = ((8 + len(pkcs7) + 7) // 8) * 8
+    win_cert = bytearray(padded_len)
+    struct.pack_into("<IHH", win_cert, 0, padded_len, 0x0200, cert_type)
+    win_cert[8 : 8 + len(pkcs7)] = pkcs7
+
+    buf = bytearray(pe_bytes)
+    sec_off = len(buf)
+    e_lfanew = struct.unpack("<I", buf[60:64])[0]
+    opt_off = e_lfanew + 24
+    struct.pack_into("<II", buf, opt_off + 112 + 32, sec_off, padded_len)
+    buf.extend(win_cert)
+    if truncate_bytes > 0:
+        buf = buf[:-truncate_bytes]
+    return bytes(buf)
+
+
+def _build_thin_slice_with_cmds(*, cpu_type: int, signed: bool, dylib_path: str) -> bytes:
+    dl_bytes = dylib_path.encode("ascii") + b"\x00"
+    dl_pad = (8 - (len(dl_bytes) % 8)) % 8
+    dl_cmd_size = 24 + len(dl_bytes) + dl_pad
+    seg_cmd_size = 72
+    sig_cmd_size = 16 if signed else 0
+    ncmds = 3 if signed else 2
+    cmds_size = seg_cmd_size + dl_cmd_size + sig_cmd_size
+
+    sig_payload_off = 32 + cmds_size
+    sig_payload_len = 32 if signed else 0
+    total = sig_payload_off + sig_payload_len
+    buf = bytearray(total)
+    struct.pack_into("<IIIIIIII", buf, 0, 0xFEEDFACF, cpu_type, 0, 2, ncmds, cmds_size, 0, 0)
+
+    off = 32
+    struct.pack_into("<II", buf, off, 0x19, seg_cmd_size)
+    buf[off + 8 : off + 14] = b"__TEXT"
+    struct.pack_into("<QQQQII", buf, off + 24, 0x100000000, 0x1000, 0, 64, 5, 5)
+    off += seg_cmd_size
+
+    struct.pack_into("<IIIIII", buf, off, 0x0C, dl_cmd_size, 24, 2, 0x10000, 0x10000)
+    buf[off + 24 : off + 24 + len(dl_bytes)] = dl_bytes
+    off += dl_cmd_size
+
+    if signed:
+        struct.pack_into("<IIII", buf, off, 0x1D, 16, sig_payload_off, sig_payload_len)
+        buf[sig_payload_off : sig_payload_off + sig_payload_len] = b"\xfa\xde\x0c\xc0" + b"\x00" * 28
+
+    return bytes(buf)
+
+
+def test_pe_authenticode_and_macho_universal_fat_ioc211() -> None:
+    base_pe = _build_synthetic_pe()
+    signed_pe = _attach_win_cert(base_pe, _build_synthetic_pkcs7())
+    rep_signed, hits_signed = inspect_binary_and_heuristics(signed_pe, filename="signed.exe", target_uri="file://signed.exe")
+    assert hits_signed == []
+    assert rep_signed.hardening["signed_security_dir"] is True
+    assert rep_signed.hardening["authenticode_valid_structure"] is True
+    assert rep_signed.authenticode["signer_cn"] == "Raksa Test Publisher"
+    assert rep_signed.authenticode["signer_org"] == "Raksa Lab"
+    assert "SHA-256" in rep_signed.authenticode["digest_algorithms"]
+    assert rep_signed.authenticode["has_timestamp"] is True
+    assert rep_signed.overlay_size == 0
+
+    trunc_pe = _attach_win_cert(base_pe, _build_synthetic_pkcs7(), truncate_bytes=12)
+    _, hits_trunc = inspect_binary_and_heuristics(trunc_pe, filename="trunc.exe", target_uri="file://trunc.exe")
+    assert any(f.rule_id == "IOC-211" for f in hits_trunc)
+
+    md5_pe = _attach_win_cert(base_pe, _build_synthetic_pkcs7(digest_oid="1.2.840.113549.2.5"))
+    _, hits_md5 = inspect_binary_and_heuristics(md5_pe, filename="weak_md5.exe", target_uri="file://weak_md5.exe")
+    assert any(f.rule_id == "IOC-211" for f in hits_md5)
+
+    # Clean Universal Fat Mach-O (arm64 + x86_64, both uniformly signed, normal system dylib)
+    s_arm = _build_thin_slice_with_cmds(cpu_type=0x0100000C, signed=True, dylib_path="/usr/lib/libSystem.B.dylib")
+    s_x64 = _build_thin_slice_with_cmds(cpu_type=0x01000007, signed=True, dylib_path="/usr/lib/libSystem.B.dylib")
+    off1 = 0x100
+    off2 = off1 + len(s_arm)
+    fat_clean = bytearray(off2 + len(s_x64))
+    fat_clean[0:4] = b"\xca\xfe\xba\xbe"
+    struct.pack_into(">I", fat_clean, 4, 2)
+    struct.pack_into(">IIIII", fat_clean, 8, 0x0100000C, 0, off1, len(s_arm), 14)
+    struct.pack_into(">IIIII", fat_clean, 28, 0x01000007, 3, off2, len(s_x64), 12)
+    fat_clean[off1 : off1 + len(s_arm)] = s_arm
+    fat_clean[off2 : off2 + len(s_x64)] = s_x64
+
+    assert detect_magic(bytes(fat_clean)) == "macho"
+    rep_fat, hits_fat = inspect_binary_and_heuristics(bytes(fat_clean), filename="universal_tool", target_uri="file://universal_tool")
+    assert hits_fat == []
+    assert rep_fat.hardening["slice_count"] == 2
+    assert rep_fat.hardening["code_signed"] is True
+    assert len(rep_fat.fat_slices) == 2
+    assert "/usr/lib/libSystem.B.dylib" in rep_fat.imports
+
+    # Adversarial Universal Fat Mach-O: unsigned arm64 + signed x86_64 + /tmp/evil.dylib
+    s_bad_arm = _build_thin_slice_with_cmds(cpu_type=0x0100000C, signed=False, dylib_path="/tmp/evil_helper.dylib")
+    off2_bad = off1 + len(s_bad_arm)
+    fat_bad = bytearray(off2_bad + len(s_x64))
+    fat_bad[0:4] = b"\xca\xfe\xba\xbe"
+    struct.pack_into(">I", fat_bad, 4, 2)
+    struct.pack_into(">IIIII", fat_bad, 8, 0x0100000C, 0, off1, len(s_bad_arm), 14)
+    struct.pack_into(">IIIII", fat_bad, 28, 0x01000007, 3, off2_bad, len(s_x64), 12)
+    fat_bad[off1 : off1 + len(s_bad_arm)] = s_bad_arm
+    fat_bad[off2_bad : off2_bad + len(s_x64)] = s_x64
+
+    rep_fat_bad, hits_fat_bad = inspect_binary_and_heuristics(bytes(fat_bad), filename="universal_bad", target_uri="file://universal_bad")
+    assert any(f.rule_id == "IOC-211" for f in hits_fat_bad)
+    assert rep_fat_bad.hardening["code_signed"] is False
