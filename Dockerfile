@@ -7,7 +7,7 @@ RUN pip wheel --no-cache-dir --no-deps -w /wheels .
 
 FROM python:3.12-slim
 
-ARG VERSION=0.2.0
+ARG VERSION=0.3.0
 LABEL org.opencontainers.image.title="raksa-iocscan" \
       org.opencontainers.image.description="Defensive Malware Defense & IoC Scanner (Layer 5)" \
       org.opencontainers.image.version="${VERSION}" \

@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.3.0] - 2026-11-27
+
+### Added
+
+- **PE Authenticode DER Parser & Universal Fat Mach-O Inspector (`IOC-211`, `static_analyzer.py`)**:
+  - Added bounded ASN.1 DER TLV walker inspecting `WIN_CERTIFICATE` and PKCS#7 SignedData OIDs (`signer_cn`, `signer_org`, SHA-256/SHA-384/SHA-512/SHA-1/MD5 digests, countersignature/RFC-3161 timestamps), flagging truncated directories, malformed DER, missing SignedData OIDs, or weak MD5 digests without false alarms on valid SHA-256 Authenticode structures.
+  - Added `FAT_MAGIC`/`FAT_CIGAM`/`FAT_MAGIC_64`/`FAT_CIGAM_64` universal slice disassembly plus `LC_LOAD_DYLIB` and `LC_CODE_SIGNATURE` checks, catching mixed signed/unsigned universal slices, truncated signatures, and suspicious temporary dylib paths.
+- **OLE2 CFBF Legacy Macro Analyzer (`IOC-207`, `document_analyzer.py`)**:
+  - Added bounded pure-Python CFBF header/FAT/directory walker for `.doc`/`.xls`/`.ppt`/`.msi`/`.ole` binaries, flagging legacy VBA macro storages (`Macros`, `VBA`, `_VBA_PROJECT`, `AutoOpen`) and DDE execution formulas while keeping clean documents free of false positives.
+- **Pure-Python 7z & RAR4/RAR5 Static Scanner (`IOC-404`, `archive_scanner.py`)**:
+  - Added static header inspection for `.7z`, `.rar` (RAR4 and RAR5 with LEB128 vint decoding) detecting Zip Slip paths (`IOC-401`), declared bomb size/ratio (`IOC-402`), and AES encryption evasion (`7zAES` codec, RAR4/RAR5 encryption headers) or embedded executable payloads (`IOC-404`) without external binaries.
+- **YARA `pe.*`/`elf.*` Module Parity, `yara-x` Instance Cache & JSON Rule Cache (`yara_engine.py`)**:
+  - Added `pe.is_pe`, `pe.is_dll()`, `pe.machine`, `pe.number_of_sections`, `pe.is_signed`, `elf.type`, `elf.machine`, and `elf.number_of_sections` AST evaluation with automatic `MZ`/`\x7fELF` prefilter anchors, compiled `yara-x` instance reuse on `CompiledRuleset`, and fingerprint-validated `--rules-cache` JSON caching (zero `pickle`).
+- **Allowlist Drift Diff (`diff-allowlist`) & Continuous Watch Daemon (`watcher.py`)**:
+  - Added `diff_allowlist` (`IOC-003`) comparing live directories or newer manifests against SHA-256 allowlist baselines across added, removed, and modified artifacts.
+  - Added `run_watch` daemon and `watch` subcommand performing `mtime_ns`/`size`-based incremental scans, deduplicated SIEM Schema v1 NDJSON appends (`--siem-out`), HTTPS webhooks (`--webhook-url`), and live `/metrics` Prometheus + `/healthz` HTTP endpoints (`--metrics-addr`).
+- **14 CLI Subcommands & 10 MCP Tools (`cli.py`, `mcp_server.py`, `schema.py`)**:
+  - Expanded schema catalog from `25` to `27` rules (`+ IOC-211`, `+ IOC-404`), CLI from `12` to `14` subcommands (`+ watch`, `+ diff-allowlist`, `--rules-cache`, `signed=` binary summary), and MCP stdio tools from `9` to `10` (`+ iocscan_diff_allowlist`).
+
 ## [0.2.0] - 2026-11-27
 
 ### Added
