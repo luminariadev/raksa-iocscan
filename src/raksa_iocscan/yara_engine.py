@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import struct
 from dataclasses import dataclass, field
@@ -50,6 +52,7 @@ class CompiledRuleset:
 
     rules: list[YaraRule] = field(default_factory=list)
     raw_sources: list[str] = field(default_factory=list)
+    _yarax_compiled: Any = field(default=None, repr=False, compare=False)
 
     @property
     def total_rules(self) -> int:
@@ -191,21 +194,149 @@ def compile_rules_text(source: str, origin: str = "<memory>") -> CompiledRuleset
     return CompiledRuleset(rules=rules, raw_sources=[source])
 
 
-def load_rules_path(path: Path | str) -> CompiledRuleset:
-    """Load and compile one YARA file or all .yar/.yara files under a directory."""
+_YARA_CACHE_SCHEMA = "raksa-yara-cache-v1"
+
+
+def _collect_rule_files(path: Path | str) -> list[Path]:
     target = Path(path)
     if not target.exists():
         raise YaraSyntaxError(f"YARA path not found: {target}")
-
-    files: list[Path]
     if target.is_file():
-        files = [target]
-    else:
-        files = sorted(
-            p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in (".yar", ".yara")
-        )
-        if not files:
-            raise YaraSyntaxError(f"no .yar or .yara files found under {target}")
+        return [target]
+    files = sorted(
+        p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in (".yar", ".yara")
+    )
+    if not files:
+        raise YaraSyntaxError(f"no .yar or .yara files found under {target}")
+    return files
+
+
+def compute_rules_fingerprint(path: Path | str) -> str:
+    """Compute a deterministic SHA-256 fingerprint across one .yar/.yara file or directory."""
+    target = Path(path)
+    files = _collect_rule_files(target)
+    h = hashlib.sha256()
+    base = target if target.is_dir() else target.parent
+    for rf in files:
+        rel = rf.relative_to(base).as_posix()
+        raw = rf.read_bytes()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(hashlib.sha256(raw).digest())
+    return h.hexdigest()
+
+
+def save_rules_cache(
+    ruleset: CompiledRuleset,
+    cache_path: Path | str,
+    *,
+    source_fingerprint: str,
+) -> None:
+    """Persist a compiled YARA ruleset cleanly to a JSON cache file (atomic rename)."""
+    target = Path(cache_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": _YARA_CACHE_SCHEMA,
+        "source_fingerprint": source_fingerprint,
+        "raw_sources": list(ruleset.raw_sources),
+        "rules": [
+            {
+                "name": r.name,
+                "tags": list(r.tags),
+                "meta": dict(r.meta),
+                "is_private": r.is_private,
+                "origin": r.origin,
+                "anchor_clauses": [[b.hex() for b in clause] for clause in r.anchor_clauses],
+                "condition_ast": r.condition_ast,
+                "strings": {
+                    sid: {
+                        "kind": pat.kind,
+                        "regex_hex": pat.regex.pattern.hex(),
+                        "flags": int(pat.regex.flags),
+                        "anchor_hex": pat.literal_anchor.hex() if pat.literal_anchor is not None else None,
+                    }
+                    for sid, pat in r.strings.items()
+                },
+            }
+            for r in ruleset.rules
+        ],
+    }
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    tmp_path.replace(target)
+
+
+def load_rules_cache(
+    cache_path: Path | str,
+    *,
+    expected_fingerprint: str | None = None,
+) -> CompiledRuleset | None:
+    """Load pre-compiled YARA rules from JSON cache when fingerprint matches cleanly."""
+    cp = Path(cache_path)
+    if not cp.is_file():
+        return None
+    try:
+        payload = json.loads(cp.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema_version") != _YARA_CACHE_SCHEMA:
+        return None
+    if expected_fingerprint is not None and payload.get("source_fingerprint") != expected_fingerprint:
+        return None
+
+    raw_sources = payload.get("raw_sources")
+    raw_rules = payload.get("rules")
+    if not isinstance(raw_sources, list) or not isinstance(raw_rules, list):
+        return None
+
+    rules: list[YaraRule] = []
+    try:
+        for item in raw_rules:
+            strings: dict[str, StringPattern] = {}
+            for sid, sp in item["strings"].items():
+                pat_bytes = bytes.fromhex(sp["regex_hex"])
+                compiled_re = re.compile(pat_bytes, int(sp["flags"]))
+                anc_hex = sp.get("anchor_hex")
+                strings[sid] = StringPattern(
+                    identifier=sid,
+                    regex=compiled_re,
+                    kind=str(sp["kind"]),
+                    literal_anchor=bytes.fromhex(anc_hex) if anc_hex else None,
+                )
+            clauses = tuple(tuple(bytes.fromhex(h) for h in cl) for cl in item.get("anchor_clauses", []))
+            rules.append(
+                YaraRule(
+                    name=str(item["name"]),
+                    tags=[str(t) for t in item.get("tags", [])],
+                    meta=dict(item.get("meta", {})),
+                    strings=strings,
+                    condition_ast=_ast_lists_to_tuples(item["condition_ast"]),
+                    is_private=bool(item.get("is_private", False)),
+                    origin=str(item.get("origin", "<cache>")),
+                    anchor_clauses=clauses,
+                )
+            )
+    except (KeyError, TypeError, ValueError, re.error):
+        return None
+
+    return CompiledRuleset(rules=rules, raw_sources=[str(s) for s in raw_sources])
+
+
+def _ast_lists_to_tuples(node: Any) -> Any:
+    if isinstance(node, list):
+        return tuple(_ast_lists_to_tuples(item) for item in node)
+    return node
+
+
+def load_rules_path(path: Path | str, *, cache_path: Path | str | None = None) -> CompiledRuleset:
+    """Load and compile one YARA file or directory, optionally reusing a verified JSON cache."""
+    files = _collect_rule_files(path)
+    fingerprint = ""
+    if cache_path is not None:
+        fingerprint = compute_rules_fingerprint(path)
+        cached = load_rules_cache(cache_path, expected_fingerprint=fingerprint)
+        if cached is not None:
+            return cached
 
     all_rules: list[YaraRule] = []
     sources: list[str] = []
@@ -214,7 +345,10 @@ def load_rules_path(path: Path | str) -> CompiledRuleset:
         compiled = compile_rules_text(text, origin=str(rf))
         all_rules.extend(compiled.rules)
         sources.append(text)
-    return CompiledRuleset(rules=all_rules, raw_sources=sources)
+    ruleset = CompiledRuleset(rules=all_rules, raw_sources=sources)
+    if cache_path is not None:
+        save_rules_cache(ruleset, cache_path, source_fingerprint=fingerprint)
+    return ruleset
 
 
 def verify_rules_path(path: Path | str) -> dict[str, Any]:
@@ -289,8 +423,11 @@ def _scan_with_yara_x(ruleset: CompiledRuleset, data: bytes) -> list[YaraMatch]:
             "yara-x engine requested, but 'yara-x' package is not installed; install extra '[yara]' or use builtin"
         ) from exc
 
-    combined = "\n".join(ruleset.raw_sources)
-    compiled = yara_x.compile(combined)
+    compiled = ruleset._yarax_compiled
+    if compiled is None:
+        combined = "\n".join(ruleset.raw_sources)
+        compiled = yara_x.compile(combined)
+        ruleset._yarax_compiled = compiled
     res = compiled.scan(data)
     meta_by_name = {r.name: r for r in ruleset.rules}
     out: list[YaraMatch] = []
@@ -983,20 +1120,35 @@ class _ConditionParser:
             fn_t = self.peek(2)
             lp_t = self.peek(3)
             rp_t = self.peek(4)
+            if dot_t and dot_t.kind == "DOT" and fn_t and fn_t.kind == "IDENT":
+                if (
+                    fn_t.value in ("imphash", "is_dll")
+                    and lp_t
+                    and lp_t.kind == "LPAREN"
+                    and rp_t
+                    and rp_t.kind == "RPAREN"
+                ):
+                    for _ in range(5):
+                        self.consume()
+                    return ("pe_imphash",) if fn_t.value == "imphash" else ("pe_attr", "is_dll")
+                if fn_t.value in ("is_pe", "machine", "number_of_sections", "is_signed"):
+                    for _ in range(3):
+                        self.consume()
+                    return ("pe_attr", fn_t.value)
+
+        if tok.kind == "IDENT" and tok.value == "elf":
+            dot_t = self.peek(1)
+            fn_t = self.peek(2)
             if (
                 dot_t
                 and dot_t.kind == "DOT"
                 and fn_t
                 and fn_t.kind == "IDENT"
-                and fn_t.value == "imphash"
-                and lp_t
-                and lp_t.kind == "LPAREN"
-                and rp_t
-                and rp_t.kind == "RPAREN"
+                and fn_t.value in ("type", "machine", "number_of_sections")
             ):
-                for _ in range(5):
+                for _ in range(3):
                     self.consume()
-                return ("pe_imphash",)
+                return ("elf_attr", fn_t.value)
 
         if tok.kind == "IDENT" and tok.value == "math":
             dot_t = self.peek(1)
@@ -1157,7 +1309,8 @@ def _extract_anchor_clauses(node: Any, strings: dict[str, StringPattern]) -> tup
     """Derive fast C-level bytes-contains gate clauses from AST conjunctions/disjunctions."""
     op = node[0]
     if op == "and":
-        return _extract_anchor_clauses(node[1], strings) + _extract_anchor_clauses(node[2], strings)
+        combined = _extract_anchor_clauses(node[1], strings) + _extract_anchor_clauses(node[2], strings)
+        return tuple(dict.fromkeys(combined))
     if op == "or":
         c1 = _extract_anchor_clauses(node[1], strings)
         c2 = _extract_anchor_clauses(node[2], strings)
@@ -1181,14 +1334,21 @@ def _extract_anchor_clauses(node: Any, strings: dict[str, StringPattern]) -> tup
         if quant == "any" or (isinstance(quant, int) and quant >= 1):
             return (tuple(dict.fromkeys(anchors)),)
         return ()
-    if op == "cmp" and node[1] == "==" and node[2][0] == "read_int" and node[3][0] == "int":
-        fn, off_n = node[2][1], node[2][2]
-        val = node[3][1]
-        if off_n == ("int", 0):
-            if fn == "uint16" and val == 0x5A4D:
-                return ((b"MZ",),)
-            if fn == "uint32" and val == 0x464C457F:
-                return ((b"\x7fELF",),)
+    if op in ("pe_imphash", "pe_attr"):
+        return ((b"MZ",),)
+    if op == "elf_attr":
+        return ((b"\x7fELF",),)
+    if op == "cmp":
+        if node[1] == "==" and node[2][0] == "read_int" and node[3][0] == "int":
+            fn, off_n = node[2][1], node[2][2]
+            val = node[3][1]
+            if off_n == ("int", 0):
+                if fn == "uint16" and val == 0x5A4D:
+                    return ((b"MZ",),)
+                if fn == "uint32" and val == 0x464C457F:
+                    return ((b"\x7fELF",),)
+        if node[2][0] in ("pe_attr", "pe_imphash", "elf_attr"):
+            return _extract_anchor_clauses(node[2], strings)
     return ()
 
 
@@ -1228,6 +1388,15 @@ def _eval_expr(
             else:
                 ctx["pe_imphash"] = ""
         return ctx["pe_imphash"]
+    if op == "pe_attr":
+        info = _lazy_pe_info(data, ctx)
+        attr = node[1]
+        if attr == "is_pe":
+            return bool(info["is_pe"])
+        return info.get(attr)
+    if op == "elf_attr":
+        info = _lazy_elf_info(data, ctx)
+        return info.get(node[1])
     if op == "math_entropy":
         from .static_analyzer import shannon_entropy
 
@@ -1318,6 +1487,75 @@ def _eval_expr(
         if cmp_op == ">=":
             return lv >= rv
     return False
+
+
+def _lazy_pe_info(data: bytes, ctx: dict[str, Any]) -> dict[str, Any]:
+    if "pe_info" in ctx:
+        return ctx["pe_info"]
+    res: dict[str, Any] = {
+        "is_pe": False,
+        "is_dll": False,
+        "machine": None,
+        "number_of_sections": None,
+        "is_signed": False,
+    }
+    if len(data) >= 64 and data[:2] == b"MZ":
+        e_lfanew = struct.unpack("<I", data[60:64])[0]
+        if e_lfanew + 24 <= len(data) and data[e_lfanew : e_lfanew + 4] == b"PE\x00\x00":
+            coff_off = e_lfanew + 4
+            machine, num_sections, _, _, _, _, chars = struct.unpack("<HHIIIHH", data[coff_off : coff_off + 20])
+            opt_off = coff_off + 20
+            sec_off = 0
+            sec_size = 0
+            if opt_off + 2 <= len(data):
+                opt_magic = struct.unpack("<H", data[opt_off : opt_off + 2])[0]
+                if opt_magic == 0x10B and opt_off + 96 <= len(data):
+                    num_dd = min(struct.unpack("<I", data[opt_off + 92 : opt_off + 96])[0], 16)
+                    if num_dd >= 5 and opt_off + 136 <= len(data):
+                        sec_off, sec_size = struct.unpack("<II", data[opt_off + 128 : opt_off + 136])
+                elif opt_magic == 0x20B and opt_off + 112 <= len(data):
+                    num_dd = min(struct.unpack("<I", data[opt_off + 108 : opt_off + 112])[0], 16)
+                    if num_dd >= 5 and opt_off + 152 <= len(data):
+                        sec_off, sec_size = struct.unpack("<II", data[opt_off + 144 : opt_off + 152])
+            is_signed = False
+            if sec_size > 0:
+                from .static_analyzer import _parse_pe_authenticode
+
+                auth_info, _ = _parse_pe_authenticode(data, sec_off, sec_size)
+                is_signed = bool(auth_info.get("valid_structure", False))
+            res = {
+                "is_pe": True,
+                "is_dll": bool(chars & 0x2000),
+                "machine": machine,
+                "number_of_sections": num_sections,
+                "is_signed": is_signed,
+            }
+    ctx["pe_info"] = res
+    return res
+
+
+def _lazy_elf_info(data: bytes, ctx: dict[str, Any]) -> dict[str, Any]:
+    if "elf_info" in ctx:
+        return ctx["elf_info"]
+    res: dict[str, Any] = {"type": None, "machine": None, "number_of_sections": None}
+    if len(data) >= 52 and data[:4] == b"\x7fELF":
+        ei_class = data[4]
+        ei_data = data[5]
+        endian = "<" if ei_data == 1 else (">" if ei_data == 2 else "")
+        if endian and ei_class in (1, 2):
+            is_64 = ei_class == 2
+            if is_64 and len(data) >= 64:
+                e_type, e_machine, _, _, _, _, _, _, _, _, _, e_shnum, _ = struct.unpack(
+                    f"{endian}HHIQQQIHHHHHH", data[16:64]
+                )
+                res = {"type": e_type, "machine": e_machine, "number_of_sections": e_shnum}
+            elif not is_64:
+                e_type, e_machine, _, _, _, _, _, _, _, _, _, e_shnum, _ = struct.unpack(
+                    f"{endian}HHIIIIIHHHHHH", data[16:52]
+                )
+                res = {"type": e_type, "machine": e_machine, "number_of_sections": e_shnum}
+    ctx["elf_info"] = res
+    return res
 
 
 def _slug(raw: str) -> str:

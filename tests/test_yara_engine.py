@@ -11,7 +11,10 @@ from raksa_iocscan.builtin_rules import get_builtin_ruleset
 from raksa_iocscan.yara_engine import (
     YaraSyntaxError,
     compile_rules_text,
+    compute_rules_fingerprint,
     evaluate_yara,
+    load_rules_cache,
+    load_rules_path,
     scan_bytes,
     verify_rules_path,
 )
@@ -191,3 +194,65 @@ def test_builtin_26_rules_match_synthetic_and_zero_fp_on_own_source() -> None:
     for py_file in sorted(src_root.glob("*.py")):
         data = py_file.read_bytes()
         assert scan_bytes(builtin, data) == [], f"Unexpected built-in YARA match in {py_file.name}"
+
+
+def test_yara_pe_elf_module_parity_and_json_rules_cache(tmp_path) -> None:
+    # Build minimal PE DLL + ELF64 buffers
+    pe_dll = bytearray(0x200)
+    pe_dll[0:2] = b"MZ"
+    struct.pack_into("<I", pe_dll, 60, 0x80)
+    pe_dll[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", pe_dll, 0x84, 0x8664, 2, 1700000000, 0, 0, 240, 0x2022)  # DLL flag 0x2000
+    struct.pack_into("<H", pe_dll, 0x98, 0x20B)
+
+    elf64 = bytearray(64)
+    elf64[0:4] = b"\x7fELF"
+    elf64[4] = 2
+    elf64[5] = 1
+    struct.pack_into("<HHIQQQIHHHHHH", elf64, 16, 3, 0x3E, 1, 0, 0, 0, 0, 64, 56, 0, 64, 4, 0)
+
+    yar_file = tmp_path / "parity.yar"
+    yar_file.write_text(
+        """
+import "pe"
+import "elf"
+rule PE_Unsigned_DLL {
+    meta:
+        severity = "medium"
+    condition:
+        pe.is_pe and pe.is_dll() and pe.machine == 0x8664 and pe.number_of_sections == 2 and not pe.is_signed
+}
+rule ELF_Shared_X64 {
+    meta:
+        severity = "high"
+    condition:
+        elf.type == 3 and elf.machine == 0x3E and elf.number_of_sections == 4
+}
+""",
+        encoding="utf-8",
+    )
+
+    cache_file = tmp_path / "rules.cache.json"
+    rs1 = load_rules_path(yar_file, cache_path=cache_file)
+    assert cache_file.is_file()
+    fp1 = compute_rules_fingerprint(yar_file)
+    assert rs1.rules[0].anchor_clauses == ((b"MZ",),)
+    assert rs1.rules[1].anchor_clauses == ((b"\x7fELF",),)
+
+    cached_rs = load_rules_cache(cache_file, expected_fingerprint=fp1)
+    assert cached_rs is not None
+    assert [m.rule for m in scan_bytes(cached_rs, bytes(pe_dll))] == ["PE_Unsigned_DLL"]
+    assert [m.rule for m in scan_bytes(cached_rs, bytes(elf64))] == ["ELF_Shared_X64"]
+    assert scan_bytes(cached_rs, b"plain benign buffer") == []
+
+    # Mutating source file invalidates cache cleanly and updates compiled ruleset
+    yar_file.write_text(
+        'rule Updated_Rule { meta: severity = "low" strings: $x = "UPDATED_CACHE_MARKER" condition: $x }\n',
+        encoding="utf-8",
+    )
+    fp2 = compute_rules_fingerprint(yar_file)
+    assert fp2 != fp1
+    assert load_rules_cache(cache_file, expected_fingerprint=fp2) is None
+
+    rs2 = load_rules_path(yar_file, cache_path=cache_file)
+    assert [m.rule for m in scan_bytes(rs2, b"has UPDATED_CACHE_MARKER token")] == ["Updated_Rule"]
