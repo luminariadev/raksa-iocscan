@@ -51,7 +51,7 @@ _STIX_PATTERN_RE = re.compile(
 
 # Behavioral IOC patterns constructed without literal payload strings in source.
 _RAW_IP_DOWNLOAD_RE = re.compile(
-    r"\b(?:cur" + r"l|wg" + r"et|Invoke-Web" + r"Request|iwr)\b[^\n]{0,120}\bhttps?://(?:\d{1,3}\.){3}\d{1,3}",
+    r"\b(?:cur" + r"l|wg" + r"et|Invoke-Web" + r"Request|iwr|Download" + r"String|Download" + r"File)\b[^\n]{0,120}\bhttps?://(?:\d{1,3}\.){3}\d{1,3}",
     re.IGNORECASE,
 )
 _ONION_URL_RE = re.compile(r"https?://[a-z2-7]{16,56}\.on" + r"ion\b", re.IGNORECASE)
