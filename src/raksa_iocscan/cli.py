@@ -1,4 +1,4 @@
-"""Command-line interface for raksa-iocscan (12 subcommands, Raksa Schema v1 exit codes)."""
+"""Command-line interface for raksa-iocscan (14 subcommands, Raksa Schema v1 exit codes)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from .hash_engine import (
     OnlineIntelConfig,
     compute_fuzzy_hash,
     detect_hash_algo,
+    diff_allowlist,
     evaluate_file_hashes,
     generate_hash_manifest,
     load_allowlist,
@@ -46,6 +47,7 @@ from .schema import (
     rule_catalog,
 )
 from .static_analyzer import DEFAULT_ENTROPY_THRESHOLD, inspect_binary_and_heuristics
+from .watcher import WatchConfig, run_watch
 from .yara_engine import (
     CompiledRuleset,
     YaraEngineError,
@@ -64,6 +66,7 @@ _COMMON_FLAGS_WITH_VALUES = frozenset({
     "--sha256",
     "--workers",
     "--rules",
+    "--rules-cache",
     "--yara-engine",
     "--hash-db",
     "--allowlist",
@@ -77,6 +80,11 @@ _COMMON_FLAGS_WITH_VALUES = frozenset({
     "--entropy",
     "--max-file-mb",
     "--max-depth",
+    "--interval",
+    "--siem-out",
+    "--webhook-url",
+    "--metrics-addr",
+    "--max-cycles",
     "--format",
     "--fail-on",
     "--output",
@@ -131,10 +139,14 @@ def run(
             return _cmd_verify_yara(rest, out)
         if subcmd == "hash-manifest":
             return _cmd_hash_manifest(rest, out)
+        if subcmd == "diff-allowlist":
+            return _cmd_diff_allowlist(rest, out)
         if subcmd == "scan":
             return _cmd_scan(rest, out, err, modules=frozenset({"hash", "yara", "static", "ioc", "archive", "policy"}))
         if subcmd == "scan-yara":
             return _cmd_scan(rest, out, err, modules=frozenset({"yara"}))
+        if subcmd == "watch":
+            return _cmd_watch(rest, out)
         if subcmd == "check-hash":
             return _cmd_check_hash(rest, out)
         if subcmd == "inspect-binary":
@@ -208,12 +220,13 @@ def _cmd_rules(args: list[str], out: TextIO) -> int:
 def _cmd_verify_yara(args: list[str], out: TextIO) -> int:
     parser = _StrictParser(prog=f"{TOOL_NAME} verify-yara")
     parser.add_argument("--rules", default="", help="YARA file or directory to validate")
+    parser.add_argument("--rules-cache", default="", help="optional JSON rules cache file to populate/reuse")
     parser.add_argument("--format", default="table", help="table or json")
     ns, pos = _parse_with_optional_path(parser, args, target_flag="--rules")
     target = ns.rules or pos
     if not target:
         raise _CliParserError("verify-yara requires --rules <path> or positional path")
-    summary = verify_rules_path(target)
+    summary = verify_rules_path(target, cache_path=Path(ns.rules_cache) if ns.rules_cache else None)
     if ns.format.strip().lower() == "json":
         out.write(json.dumps(summary, indent=2) + "\n")
     else:
@@ -236,11 +249,11 @@ def _cmd_hash_manifest(args: list[str], out: TextIO) -> int:
     return EXIT_OK
 
 
-def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[str]) -> int:
-    parser = _StrictParser(prog=f"{TOOL_NAME} scan")
+def _register_common_scan_args(parser: _StrictParser) -> None:
     parser.add_argument("--path", default=".", help="target file or directory")
     parser.add_argument("--workers", type=int, default=4, help="parallel file workers (1-16)")
     parser.add_argument("--rules", default="", help="custom .yar/.yara file or directory")
+    parser.add_argument("--rules-cache", default="", help="JSON rules cache file for custom YARA rules")
     parser.add_argument("--no-builtin-rules", action="store_true", help="disable built-in YARA rules")
     parser.add_argument("--yara-engine", default="builtin", help="builtin or yara-x")
     parser.add_argument("--hash-db", default="", help="local blocklist/watchlist hash DB (JSON/CSV/TXT)")
@@ -257,22 +270,18 @@ def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[
     parser.add_argument("--no-cache", action="store_true", help="bypass online intel disk cache")
     parser.add_argument("--policy", default="", help="path to .iocscan.yml policy file")
     parser.add_argument("--baseline", default="", help="path to baseline JSON file")
-    parser.add_argument("--write-baseline", default="", help="write deterministic baseline JSON and suppress")
     parser.add_argument("--entropy", type=float, default=None, help="override file Shannon entropy threshold")
     parser.add_argument("--max-file-mb", type=int, default=None, help="max file size in MiB for content inspection")
-    parser.add_argument("--no-archives", action="store_true", help="skip in-memory ZIP/TAR inspection")
-    parser.add_argument("--format", default="table", help="table, json, sarif, markdown, or ndjson")
-    parser.add_argument("--fail-on", default="high", help="critical, high, medium, low, info, or none")
-    parser.add_argument("--output", default="", help="write rendered report to file")
-    ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
-    target = Path(pos or ns.path)
+    parser.add_argument("--no-archives", action="store_true", help="skip in-memory archive inspection")
 
+
+def _scan_config_from_ns(ns: argparse.Namespace, target: Path, *, modules: frozenset[str]) -> ScanConfig:
     provider = _validate_provider(ns.online_provider)
-    fail_thr = _parse_fail_on(ns.fail_on)
-    cfg = ScanConfig(
+    return ScanConfig(
         path=target,
         workers=ns.workers,
         rules_path=Path(ns.rules) if ns.rules else None,
+        rules_cache_path=Path(ns.rules_cache) if ns.rules_cache else None,
         use_builtin_rules=not ns.no_builtin_rules,
         yara_engine=ns.yara_engine,
         hash_db_path=Path(ns.hash_db) if ns.hash_db else None,
@@ -290,6 +299,20 @@ def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[
         scan_archives=not ns.no_archives,
         modules=modules,
     )
+
+
+def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[str]) -> int:
+    parser = _StrictParser(prog=f"{TOOL_NAME} scan")
+    _register_common_scan_args(parser)
+    parser.add_argument("--write-baseline", default="", help="write deterministic baseline JSON and suppress")
+    parser.add_argument("--format", default="table", help="table, json, sarif, markdown, or ndjson")
+    parser.add_argument("--fail-on", default="high", help="critical, high, medium, low, info, or none")
+    parser.add_argument("--output", default="", help="write rendered report to file")
+    ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
+    target = Path(pos or ns.path)
+
+    fail_thr = _parse_fail_on(ns.fail_on)
+    cfg = _scan_config_from_ns(ns, target, modules=modules)
     report, _ = scan_path(cfg)
     if ns.write_baseline:
         write_baseline(ns.write_baseline, report.findings)
@@ -297,6 +320,81 @@ def _cmd_scan(args: list[str], out: TextIO, _err: TextIO, *, modules: frozenset[
     rendered = format_report(report, ns.format)
     _emit_output(rendered, ns.output, out)
     return _gate_exit_code(report.findings, fail_thr)
+
+
+def _cmd_diff_allowlist(args: list[str], out: TextIO) -> int:
+    parser = _StrictParser(prog=f"{TOOL_NAME} diff-allowlist")
+    parser.add_argument("--path", default="", help="target directory, file, or newer allowlist JSON")
+    parser.add_argument("--allowlist", default="", help="baseline SHA-256 allowlist manifest JSON")
+    parser.add_argument("--target-is-manifest", action="store_true", help="treat --path explicitly as manifest JSON")
+    parser.add_argument("--format", default="table", help="table, json, sarif, markdown, or ndjson")
+    parser.add_argument("--fail-on", default="high", help="critical, high, medium, low, info, or none")
+    parser.add_argument("--output", default="", help="write output to file")
+    ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
+    raw_target = pos or ns.path
+    if not raw_target or not ns.allowlist:
+        raise _CliParserError("diff-allowlist requires --path <target> and --allowlist <manifest>")
+
+    fail_thr = _parse_fail_on(ns.fail_on)
+    diff_rep, findings = diff_allowlist(
+        raw_target,
+        ns.allowlist,
+        target_is_manifest=ns.target_is_manifest,
+    )
+    findings.sort(key=lambda f: (-f.severity.rank, f.rule_id, f.target, f.id))
+    report = Report(findings=findings)
+    fmt = ns.format.strip().lower()
+    if fmt == "table":
+        summary_line = (
+            f"[diff] added={len(diff_rep.added)} removed={len(diff_rep.removed)} "
+            f"modified={len(diff_rep.modified)} unchanged={diff_rep.unchanged_count}\n"
+        )
+        rendered = summary_line + format_report(report, "table")
+    elif fmt == "json":
+        payload = report.to_dict()
+        payload["allowlist_diff"] = diff_rep.to_dict()
+        rendered = json.dumps(payload, indent=2) + "\n"
+    else:
+        rendered = format_report(report, fmt)
+    _emit_output(rendered, ns.output, out)
+    return _gate_exit_code(report.findings, fail_thr)
+
+
+def _cmd_watch(args: list[str], out: TextIO) -> int:
+    parser = _StrictParser(prog=f"{TOOL_NAME} watch")
+    _register_common_scan_args(parser)
+    parser.add_argument("--interval", type=float, default=2.0, help="polling interval in seconds")
+    parser.add_argument("--siem-out", default="", help="append Schema v1 NDJSON alerts to file")
+    parser.add_argument("--webhook-url", default="", help="HTTPS webhook URL for deduplicated alert batches")
+    parser.add_argument("--metrics-addr", default="", help="host:port to serve Prometheus /metrics and /healthz")
+    parser.add_argument("--once", action="store_true", help="run exactly one watch cycle and exit")
+    parser.add_argument("--max-cycles", type=int, default=None, help="stop cleanly after N polling cycles")
+    ns, pos = _parse_with_optional_path(parser, args, target_flag="--path")
+    target = Path(pos or ns.path)
+
+    if ns.interval <= 0:
+        raise _CliParserError("--interval must be greater than 0")
+    max_cycles = 1 if ns.once else ns.max_cycles
+    if max_cycles is not None and max_cycles < 1:
+        raise _CliParserError("--max-cycles must be >= 1")
+
+    cfg = _scan_config_from_ns(
+        ns,
+        target,
+        modules=frozenset({"hash", "yara", "static", "ioc", "archive", "policy"}),
+    )
+    run_watch(
+        WatchConfig(
+            scan_config=cfg,
+            interval_seconds=ns.interval,
+            siem_out=Path(ns.siem_out) if ns.siem_out else None,
+            webhook_url=ns.webhook_url or None,
+            metrics_addr=ns.metrics_addr or None,
+            max_cycles=max_cycles,
+        ),
+        stdout=out,
+    )
+    return EXIT_OK
 
 
 def _cmd_check_hash(args: list[str], out: TextIO) -> int:
@@ -401,9 +499,12 @@ def _cmd_inspect_binary(args: list[str], out: TextIO) -> int:
         )
         fuzzy = compute_fuzzy_hash(data)
         report = Report(findings=findings)
+        is_signed = bool(meta.hardening.get("authenticode_valid_structure") or meta.hardening.get("code_signed"))
+        slice_part = f" slices={len(meta.fat_slices)}" if meta.fat_slices else ""
         summary_line = (
             f"[binary] type={meta.file_type} size={meta.size} entropy={meta.entropy:.4f} "
             f"sections={len(meta.sections)} imports={len(meta.imports)} overlay={meta.overlay_size} "
+            f"signed={'yes' if is_signed else 'no'}{slice_part} "
             f"imphash={meta.imphash or 'none'} fuzzy={fuzzy or 'none'}\n"
         )
         rendered = summary_line + format_report(report, "table")
@@ -670,15 +771,17 @@ def _usage_text() -> str:
         f"  {TOOL_NAME} <subcommand> [flags]\n\n"
         "Subcommands:\n"
         "  scan              Run unified hash, Imphash/fuzzy, YARA, static, doc, deobf, IoC, archive, policy\n"
-        "  scan-yara         Scan paths using built-in and/or custom YARA rules\n"
+        "  scan-yara         Scan paths using built-in and/or custom YARA rules (with optional --rules-cache)\n"
+        "  watch             Continuously monitor paths and stream SIEM NDJSON, webhooks, and /metrics\n"
         "  check-hash        Verify file/dir or SHA-256 against local DB, allowlist, or online providers\n"
-        "  inspect-binary    Inspect PE/ELF/Mach-O headers, Imphash, fuzzy hash, entropy, and masquerading\n"
-        "  inspect-document  Inspect OOXML macros/templates/DDE, PDF active objects, LNK, HTA, and SVG\n"
+        "  diff-allowlist    Compare directory or newer manifest against a SHA-256 allowlist baseline\n"
+        "  inspect-binary    Inspect PE/ELF/Mach-O/Fat headers, Authenticode, Imphash, fuzzy, entropy\n"
+        "  inspect-document  Inspect OOXML/OLE2 macros/templates/DDE, PDF objects, LNK, HTA, and SVG\n"
         "  decode-payload    Statically decode Base64/UTF-16LE/zlib/hex payload stages and scan them\n"
         "  extract-iocs      Extract IPs/domains/URLs/hashes or match STIX/JSON/CSV IoC feeds\n"
         "  hash-manifest     Generate deterministic SHA-256 allowlist manifest JSON\n"
         "  verify-yara       Validate .yar/.yara syntax cleanly (exit 0 valid, 1 error)\n"
-        "  rules             List all 25 built-in IOC-* rules with MITRE D3FEND mappings\n"
-        "  mcp               Launch stdio JSON-RPC 2.0 MCP server (9 tools)\n"
+        "  rules             List all 27 built-in IOC-* rules with MITRE D3FEND mappings\n"
+        "  mcp               Launch stdio JSON-RPC 2.0 MCP server (10 tools)\n"
         "  version           Print tool version, schema version, and Raksa layer\n"
     )

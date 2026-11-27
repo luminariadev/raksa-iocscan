@@ -33,14 +33,14 @@ def test_cli_all_subcommands_fixtures_and_self_dogfood(tmp_path) -> None:
     assert code == EXIT_OK, err
     ver = json.loads(out)
     assert ver["tool"] == "raksa-iocscan"
-    assert ver["version"] == "0.2.0"
+    assert ver["version"] == "0.3.0"
     assert ver["layer"] == "ioc-defense"
 
     # 2. rules --format json
     code, out, err = _run_cli("rules", "--format", "json")
     assert code == EXIT_OK, err
     rules_obj = json.loads(out)
-    assert rules_obj["total"] == 25
+    assert rules_obj["total"] == 27
 
     # 3. verify-yara valid & invalid
     code, out, err = _run_cli("verify-yara", "--rules", str(custom_yar), "--format", "json")
@@ -144,11 +144,60 @@ def test_cli_all_subcommands_fixtures_and_self_dogfood(tmp_path) -> None:
     assert code == EXIT_OK
     assert json.loads(out)["summary"]["total"] == 0
 
-    # 8. inspect-binary, inspect-document, decode-payload, scan-yara, extract-iocs, unknown subcommand
+    # 8. inspect-binary, inspect-document, decode-payload, diff-allowlist, watch, scan-yara --rules-cache
     code, out, _ = _run_cli("inspect-binary", "--path", str(susp_dir / "masquerade.pdf"), "--format", "table")
     assert code == EXIT_BREACH
     assert "[binary] type=elf" in out
+    assert "signed=" in out
     assert "fuzzy=" in out
+
+    # diff-allowlist & watch --once --siem-out
+    drift_dir = tmp_path / "drift"
+    drift_dir.mkdir()
+    (drift_dir / "ok.txt").write_text("baseline content\n", encoding="utf-8")
+    drift_manifest = tmp_path / "drift-manifest.json"
+    code, _, err = _run_cli("hash-manifest", "--path", str(drift_dir), "--output", str(drift_manifest))
+    assert code == EXIT_OK, err
+    (drift_dir / "added.txt").write_text("new file\n", encoding="utf-8")
+    code, out, err = _run_cli(
+        "diff-allowlist",
+        "--path",
+        str(drift_dir),
+        "--allowlist",
+        str(drift_manifest),
+        "--fail-on",
+        "medium",
+        "--format",
+        "json",
+    )
+    assert code == EXIT_BREACH, err
+    diff_obj = json.loads(out)
+    assert [x["path"] for x in diff_obj["allowlist_diff"]["added"]] == ["added.txt"]
+    assert any(f["rule_id"] == "IOC-003" for f in diff_obj["findings"])
+
+    watch_siem = tmp_path / "watch-siem.ndjson"
+    code, out, err = _run_cli("watch", "--path", str(susp_dir), "--once", "--siem-out", str(watch_siem))
+    assert code == EXIT_OK, err
+    assert "[watch] cycle=1" in out
+    assert watch_siem.is_file() and len(watch_siem.read_text(encoding="utf-8").strip().splitlines()) >= 1
+
+    rules_cache = tmp_path / "custom.cache.json"
+    code, _, err = _run_cli("verify-yara", "--rules", str(custom_yar), "--rules-cache", str(rules_cache))
+    assert code == EXIT_OK, err
+    assert rules_cache.is_file()
+    code, out, err = _run_cli(
+        "scan-yara",
+        "--path",
+        str(susp_dir),
+        "--rules",
+        str(custom_yar),
+        "--rules-cache",
+        str(rules_cache),
+        "--format",
+        "json",
+    )
+    assert code == EXIT_BREACH, err
+    assert any(f["rule_id"] == "IOC-102" for f in json.loads(out)["findings"])
 
     # Synthetic PDF with active OpenAction/JS
     trap_pdf = tmp_path / "trap.pdf"
@@ -188,8 +237,8 @@ def test_cli_all_subcommands_fixtures_and_self_dogfood(tmp_path) -> None:
     assert code == EXIT_ERR
 
 
-def test_mcp_stdio_lifecycle_all_9_tools(tmp_path) -> None:
-    assert len(tool_definitions()) == 9
+def test_mcp_stdio_lifecycle_all_10_tools(tmp_path) -> None:
+    assert len(tool_definitions()) == 10
 
     clean_dir = str((REPO_ROOT / "testdata" / "clean")).replace("\\", "/")
     masq_file = str((REPO_ROOT / "testdata" / "suspicious" / "masquerade.pdf")).replace("\\", "/")
@@ -210,32 +259,42 @@ def test_mcp_stdio_lifecycle_all_9_tools(tmp_path) -> None:
     b64_ps = base64.b64encode(inner_script.encode("utf-16le")).decode("ascii")
     obf_text = f"pw{'sh'} -enc {b64_ps}"
 
+    diff_target = tmp_path / "mcp_drift"
+    diff_target.mkdir()
+    (diff_target / "base.txt").write_text("v1\n", encoding="utf-8")
+    mcp_manifest = tmp_path / "mcp_manifest.json"
+    _run_cli("hash-manifest", "--path", str(diff_target), "--output", str(mcp_manifest))
+    (diff_target / "base.txt").write_text("v2\n", encoding="utf-8")
+
+    mcp_cache = tmp_path / "mcp.rules.cache.json"
+
     reqs = [
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
         json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         _call(3, "iocscan_list_rules", {"module": "yara"}),
         _call(4, "iocscan_scan_path", {"path": clean_dir}),
-        _call(5, "iocscan_scan_yara", {"path": trigger_file, "rules_path": custom_yar}),
+        _call(5, "iocscan_scan_yara", {"path": trigger_file, "rules_path": custom_yar, "rules_cache_path": str(mcp_cache)}),
         _call(6, "iocscan_check_hash", {"path": trigger_file, "hash_db_path": sample_feed}),
         _call(7, "iocscan_inspect_binary", {"path": masq_file}),
         _call(8, "iocscan_extract_iocs", {"path": dropper_file, "ioc_feed_path": sample_feed}),
         _call(9, "iocscan_verify_yara", {"rules_path": custom_yar}),
         _call(10, "iocscan_decode_payload", {"content": obf_text, "ioc_feed_path": sample_feed}),
         _call(11, "iocscan_inspect_document", {"path": str(doc_file)}),
+        _call(12, "iocscan_diff_allowlist", {"path": str(diff_target), "allowlist_path": str(mcp_manifest)}),
     ]
 
     out = io.StringIO()
     serve_stdio(io.StringIO("\n".join(reqs) + "\n"), out)
     lines = out.getvalue().strip().splitlines()
-    # 11 ID-bearing requests (notification returns no line)
-    assert len(lines) == 11
+    # 12 ID-bearing requests (notification returns no line)
+    assert len(lines) == 12
 
     init_res = json.loads(lines[0])["result"]
     assert init_res["serverInfo"]["name"] == "raksa-iocscan"
 
     listed_tools = json.loads(lines[1])["result"]["tools"]
-    assert len(listed_tools) == 9
+    assert len(listed_tools) == 10
 
     list_rules_txt = _extract_text(lines[2])
     assert json.loads(list_rules_txt)["total"] == 3
@@ -246,6 +305,7 @@ def test_mcp_stdio_lifecycle_all_9_tools(tmp_path) -> None:
 
     yara_scan = json.loads(_extract_text(lines[4]))
     assert any(f["rule_id"] == "IOC-102" for f in yara_scan["findings"])
+    assert mcp_cache.is_file()
 
     hash_scan = json.loads(_extract_text(lines[5]))
     assert any(f["rule_id"] == "IOC-001" for f in hash_scan["findings"])
@@ -270,6 +330,10 @@ def test_mcp_stdio_lifecycle_all_9_tools(tmp_path) -> None:
     doc_res = json.loads(_extract_text(lines[10]))
     assert doc_res["document_metadata"]["doc_type"] == "ooxml"
     assert any(f["rule_id"] == "IOC-207" for f in doc_res["findings"])
+
+    diff_res = json.loads(_extract_text(lines[11]))
+    assert [m["path"] for m in diff_res["allowlist_diff"]["modified"]] == ["base.txt"]
+    assert any(f["rule_id"] == "IOC-003" for f in diff_res["findings"])
 
 
 def test_v010_adversarial_bypass_regressions(tmp_path) -> None:
@@ -336,6 +400,55 @@ def test_v010_adversarial_bypass_regressions(tmp_path) -> None:
     rep = json.loads(out)
     hit_rules = {f["rule_id"] for f in rep["findings"]}
     assert {"IOC-004", "IOC-207", "IOC-208", "IOC-209", "IOC-210"} <= hit_rules, hit_rules
+
+
+def test_v030_deep_binary_archive_and_ole2_regressions(tmp_path) -> None:
+    """Verify unified `scan` flags v0.3.0 OLE2 CFBF (IOC-207), Authenticode/Fat (IOC-211), and 7z/RAR (IOC-404)."""
+    from tests.test_archive_scanner import _build_synthetic_7z, _build_synthetic_rar5_file_block
+    from tests.test_document_analyzer import _build_synthetic_ole2
+    from tests.test_static_pe_elf_macho import (
+        _attach_win_cert,
+        _build_synthetic_pe,
+        _build_synthetic_pkcs7,
+        _build_thin_slice_with_cmds,
+    )
+
+    deep_dir = tmp_path / "v030_deep"
+    deep_dir.mkdir()
+
+    # 1. Legacy OLE2 macro document -> IOC-207
+    (deep_dir / "legacy_macro.doc").write_bytes(
+        _build_synthetic_ole2(["Root Entry", "WordDocument", "Macros", "_VBA_PROJECT"], b"Sub AutoOpen()\nEnd Sub\n")
+    )
+
+    # 2. Truncated PE Authenticode signature -> IOC-211
+    bad_pe = _attach_win_cert(_build_synthetic_pe(), _build_synthetic_pkcs7(), truncate_bytes=12)
+    (deep_dir / "tampered_sig.exe").write_bytes(bad_pe)
+
+    # 3. Universal Fat Mach-O with unsigned /tmp dylib slice -> IOC-211
+    s_ok = _build_thin_slice_with_cmds(cpu_type=0x01000007, signed=True, dylib_path="/usr/lib/libSystem.B.dylib")
+    s_bad = _build_thin_slice_with_cmds(cpu_type=0x0100000C, signed=False, dylib_path="/tmp/evil.dylib")
+    off1, off2 = 0x100, 0x100 + len(s_ok)
+    fat_buf = bytearray(off2 + len(s_bad))
+    fat_buf[0:4] = b"\xca\xfe\xba\xbe"
+    struct.pack_into(">I", fat_buf, 4, 2)
+    struct.pack_into(">IIIII", fat_buf, 8, 0x01000007, 3, off1, len(s_ok), 12)
+    struct.pack_into(">IIIII", fat_buf, 28, 0x0100000C, 0, off2, len(s_bad), 14)
+    fat_buf[off1 : off1 + len(s_ok)] = s_ok
+    fat_buf[off2 : off2 + len(s_bad)] = s_bad
+    (deep_dir / "fat_bin").write_bytes(bytes(fat_buf))
+
+    # 4. AES-encrypted 7z and RAR5 -> IOC-404
+    (deep_dir / "encrypted.7z").write_bytes(_build_synthetic_7z(["payload.dat"], encrypted=True))
+    (deep_dir / "payload.rar").write_bytes(_build_synthetic_rar5_file_block("dropper.exe", encrypted=False))
+
+    code, out, err = _run_cli("scan", str(deep_dir), "--fail-on", "low", "--format", "json")
+    assert code == EXIT_BREACH, f"stderr={err}\nout={out}"
+    rep = json.loads(out)
+    rules = {f["rule_id"] for f in rep["findings"]}
+    assert {"IOC-207", "IOC-211", "IOC-404"} <= rules, rules
+    ioc211_ids = {f["id"] for f in rep["findings"] if f["rule_id"] == "IOC-211"}
+    assert len(ioc211_ids) >= 2  # both tampered_sig.exe and fat_bin triggered IOC-211
 
 
 def _call(req_id: int, tool_name: str, arguments: dict) -> str:

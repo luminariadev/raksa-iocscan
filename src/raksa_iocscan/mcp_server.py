@@ -1,4 +1,4 @@
-"""Line-bounded stdio JSON-RPC 2.0 MCP server exposing 9 defensive tools."""
+"""Line-bounded stdio JSON-RPC 2.0 MCP server exposing 10 defensive tools."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from .hash_engine import (
     OnlineIntelConfig,
     compute_fuzzy_hash,
     detect_hash_algo,
+    diff_allowlist,
     evaluate_file_hashes,
     load_allowlist,
     load_hash_database,
@@ -47,11 +48,11 @@ MAX_LINE_BYTES = 2 * 1024 * 1024
 
 
 def tool_definitions() -> list[dict[str, Any]]:
-    """Return all 9 MCP tool definitions registered by raksa-iocscan."""
+    """Return all 10 MCP tool definitions registered by raksa-iocscan."""
     return [
         {
             "name": "iocscan_list_rules",
-            "description": "List all 25 raksa-iocscan IOC-* defensive rules with severities and MITRE D3FEND IDs.",
+            "description": "List all 27 raksa-iocscan IOC-* defensive rules with severities and MITRE D3FEND IDs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -65,7 +66,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "iocscan_scan_path",
-            "description": "Run unified parallel IoC, YARA, hash/Imphash/fuzzy reputation, static PE/ELF/Mach-O, document, deobfuscator, archive, and policy scan on a file or directory.",
+            "description": "Run unified parallel IoC, YARA, hash/Imphash/fuzzy reputation, static PE/ELF/Mach-O/Authenticode, document (OOXML/OLE2/PDF/LNK/HTA/SVG), deobfuscator, archive (ZIP/TAR/7z/RAR), and policy scan on a file or directory.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
@@ -73,6 +74,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "path": {"type": "string", "description": "File or directory to scan."},
                     "workers": {"type": "integer", "description": "Parallel worker threads (default 4)."},
                     "rules_path": {"type": "string", "description": "Optional custom .yar/.yara file or directory."},
+                    "rules_cache_path": {"type": "string", "description": "Optional JSON rules cache file for custom YARA rules."},
                     "hash_db_path": {"type": "string", "description": "Optional offline hash/imphash/fuzzy DB path."},
                     "allowlist_path": {"type": "string", "description": "Optional SHA-256 allowlist JSON path."},
                     "ioc_feed_path": {"type": "string", "description": "Optional STIX/JSON/CSV IoC feed path."},
@@ -96,6 +98,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "content": {"type": "string", "description": "Inline UTF-8 content to scan instead of reading a path."},
                     "target": {"type": "string", "description": "Logical target name for inline content."},
                     "rules_path": {"type": "string", "description": "Optional custom YARA file or directory."},
+                    "rules_cache_path": {"type": "string", "description": "Optional JSON rules cache file for custom YARA rules."},
                     "rules_text": {"type": "string", "description": "Optional inline YARA rules text."},
                     "yara_engine": {"type": "string", "description": "Engine: builtin (default) or yara-x."},
                     "format": {"type": "string", "description": "Output format: json (default), sarif, table, markdown, or ndjson."},
@@ -151,12 +154,26 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "iocscan_inspect_document",
-            "description": "Statically inspect Office OOXML (.docx/.docm/.xlsx/.pptx), PDF active objects, Windows .lnk shortcuts, HTA, and SVG smuggling payloads.",
+            "description": "Statically inspect Office OOXML (.docx/.docm/.xlsx/.pptx), legacy OLE2 (.doc/.xls/.ppt), PDF active objects, Windows .lnk shortcuts, HTA, and SVG smuggling payloads.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": {"type": "string", "description": "Document, PDF, LNK, HTA, or SVG file path to inspect."},
+                    "path": {"type": "string", "description": "Document, OLE2, PDF, LNK, HTA, or SVG file path to inspect."},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "iocscan_diff_allowlist",
+            "description": "Compare a live directory, file, or newer manifest against a SHA-256 allowlist baseline and report added, modified, and removed drift (IOC-003).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "allowlist_path"],
+                "properties": {
+                    "path": {"type": "string", "description": "Target directory, file, or newer allowlist JSON."},
+                    "allowlist_path": {"type": "string", "description": "Baseline allowlist manifest JSON path."},
+                    "target_is_manifest": {"type": "boolean", "description": "Treat path explicitly as an allowlist manifest JSON."},
                 },
                 "additionalProperties": False,
             },
@@ -289,6 +306,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 path=Path(target),
                 workers=int(args.get("workers") or 4),
                 rules_path=Path(str(args["rules_path"])) if args.get("rules_path") else None,
+                rules_cache_path=Path(str(args["rules_cache_path"])) if args.get("rules_cache_path") else None,
                 hash_db_path=Path(str(args["hash_db_path"])) if args.get("hash_db_path") else None,
                 allowlist_path=Path(str(args["allowlist_path"])) if args.get("allowlist_path") else None,
                 ioc_feed_path=Path(str(args["ioc_feed_path"])) if args.get("ioc_feed_path") else None,
@@ -304,10 +322,12 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "iocscan_scan_yara":
             fmt = str(args.get("format") or "json")
             eng = str(args.get("yara_engine") or "builtin")
+            rcache = str(args.get("rules_cache_path") or "")
             if args.get("content") is not None:
                 combined = _compile_mcp_ruleset(
                     rules_path=str(args.get("rules_path") or ""),
                     rules_text=str(args.get("rules_text") or ""),
+                    rules_cache_path=rcache,
                 )
                 tgt = str(args.get("target") or "inline.txt")
                 hits = evaluate_yara(
@@ -324,6 +344,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             cfg = ScanConfig(
                 path=Path(target),
                 rules_path=Path(str(args["rules_path"])) if args.get("rules_path") else None,
+                rules_cache_path=Path(rcache) if rcache else None,
                 yara_engine=eng,
                 modules=frozenset({"yara"}),
             )
@@ -425,6 +446,21 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             rep["document_metadata"] = doc_rep.to_dict()
             return _ok_text(json.dumps(rep, indent=2))
 
+        if name == "iocscan_diff_allowlist":
+            target_s = str(args.get("path") or "").strip()
+            allow_s = str(args.get("allowlist_path") or "").strip()
+            if not target_s or not allow_s:
+                return _err_text("iocscan_diff_allowlist requires path and allowlist_path")
+            diff_rep, hits = diff_allowlist(
+                target_s,
+                allow_s,
+                target_is_manifest=bool(args.get("target_is_manifest", False)),
+            )
+            hits.sort(key=lambda f: (-f.severity.rank, f.rule_id, f.target, f.id))
+            rep = Report(findings=hits).to_dict()
+            rep["allowlist_diff"] = diff_rep.to_dict()
+            return _ok_text(json.dumps(rep, indent=2))
+
         if name == "iocscan_extract_iocs":
             feed = load_ioc_feed(str(args["ioc_feed_path"])) if args.get("ioc_feed_path") else None
             if args.get("content") is not None:
@@ -477,12 +513,12 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _err_text(str(exc))
 
 
-def _compile_mcp_ruleset(rules_path: str = "", rules_text: str = "") -> CompiledRuleset:
+def _compile_mcp_ruleset(rules_path: str = "", rules_text: str = "", rules_cache_path: str = "") -> CompiledRuleset:
     bi = get_builtin_ruleset()
     rules = list(bi.rules)
     srcs = list(bi.raw_sources)
     if rules_path:
-        ext_rs = load_rules_path(rules_path)
+        ext_rs = load_rules_path(rules_path, cache_path=Path(rules_cache_path) if rules_cache_path else None)
         rules.extend(ext_rs.rules)
         srcs.extend(ext_rs.raw_sources)
     if rules_text:

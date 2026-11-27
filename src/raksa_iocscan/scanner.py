@@ -60,6 +60,7 @@ class ScanConfig:
     path: Path
     workers: int = 4
     rules_path: Path | None = None
+    rules_cache_path: Path | None = None
     use_builtin_rules: bool = True
     yara_engine: str = "builtin"
     hash_db_path: Path | None = None
@@ -154,7 +155,7 @@ def _load_resources(target: Path, config: ScanConfig) -> _LoadedResources:
         rules.extend(bi.rules)
         raw_sources.extend(bi.raw_sources)
     if "yara" in config.modules and config.rules_path is not None:
-        custom = load_rules_path(config.rules_path)
+        custom = load_rules_path(config.rules_path, cache_path=config.rules_cache_path)
         rules.extend(custom.rules)
         raw_sources.extend(custom.raw_sources)
     ruleset = CompiledRuleset(rules=rules, raw_sources=raw_sources) if rules else None
@@ -276,7 +277,11 @@ def _scan_single_file(
     if (
         "archive" in config.modules
         and config.scan_archives
-        and is_archive_filename(file_path.name)
+        and (
+            is_archive_filename(file_path.name)
+            or data[:6] == b"7z\xbc\xaf\x27\x1c"
+            or data[:6] == b"Rar!\x1a\x07"
+        )
         and not is_document_filename(file_path.name)
     ):
         def _inspect_member(member_bytes: bytes, member_name: str, member_uri: str) -> list[Finding]:
@@ -394,6 +399,7 @@ def _inspect_payload_bytes(
 def _is_document_candidate(data: bytes, filename: str) -> bool:
     return (
         is_document_filename(filename)
+        or data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
         or data.lstrip()[:5] == b"%PDF-"
         or data[:4] == b"L\x00\x00\x00"
     )

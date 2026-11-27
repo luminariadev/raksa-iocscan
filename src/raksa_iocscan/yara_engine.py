@@ -351,9 +351,9 @@ def load_rules_path(path: Path | str, *, cache_path: Path | str | None = None) -
     return ruleset
 
 
-def verify_rules_path(path: Path | str) -> dict[str, Any]:
-    """Validate YARA rules at path and return metadata summary."""
-    compiled = load_rules_path(path)
+def verify_rules_path(path: Path | str, *, cache_path: Path | str | None = None) -> dict[str, Any]:
+    """Validate YARA rules at path (optionally populating JSON cache) and return metadata summary."""
+    compiled = load_rules_path(path, cache_path=cache_path)
     return {
         "valid": True,
         "total_rules": compiled.total_rules,
