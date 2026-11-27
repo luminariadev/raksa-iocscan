@@ -1,0 +1,2 @@
+raksa-iocscan-synthetic-sample-trigger-v1
+RAKSA_CUSTOM_SYNTHETIC_MARKER

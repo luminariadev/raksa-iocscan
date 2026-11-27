@@ -1,0 +1,29 @@
+{
+  "description": "Benign RFC5737/RFC2606 synthetic IoC & hash sample feed for raksa-iocscan",
+  "blocklist": [
+    {
+      "sha256": "1d333d01978c57abcaa7ae8b6b19bbf4017f96b52096b50c4e679523a1224525",
+      "label": "RaksaSyntheticHashTrigger",
+      "severity": "critical",
+      "source": "examples/sample-ioc-feed.json"
+    }
+  ],
+  "ips": [
+    {
+      "value": "198.51.100.77",
+      "label": "SyntheticTestIP-RFC5737"
+    }
+  ],
+  "domains": [
+    {
+      "value": "c2.example.invalid",
+      "label": "SyntheticTestDomain-RFC2606"
+    }
+  ],
+  "urls": [
+    {
+      "value": "http://198.51.100.77/stage.sh",
+      "label": "SyntheticStageURL"
+    }
+  ]
+}

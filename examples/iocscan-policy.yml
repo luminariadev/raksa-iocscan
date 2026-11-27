@@ -1,0 +1,21 @@
+min_severity: low
+max_file_size_mb: 50
+entropy_threshold: 7.3
+
+exclude_globs:
+  - "*.log"
+  - "dist/*"
+
+suppressions:
+  - rule_id: "IOC-205"
+    target_contains: "legacy/signed_helper.exe"
+    reason: "Signed legacy internal helper binary pending vendor rebuild"
+    expires_on: "2027-12-31"
+
+custom_rules:
+  - id: "ORG-TEST-001"
+    title: "Disallow unapproved staging marker in production bundle"
+    severity: medium
+    pattern: "INTERNAL_STAGING_ONLY"
+    path_glob: "*.txt"
+    remediation: "Strip internal staging markers prior to release."
