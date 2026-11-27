@@ -11,12 +11,16 @@ from raksa_iocscan.hash_engine import (
     OnlineIntelConfig,
     compute_bytes_hashes,
     compute_file_hashes,
+    compute_fuzzy_hash,
     evaluate_file_hashes,
+    evaluate_variant_hashes,
+    fuzzy_similarity,
     generate_hash_manifest,
     load_allowlist,
     load_hash_database,
     validate_intel_url,
 )
+from raksa_iocscan.static_analyzer import compute_pe_imphash
 from raksa_iocscan.ioc_extractor import (
     evaluate_observables,
     extract_observables,
@@ -152,3 +156,110 @@ def test_ioc_extractor_stix_and_behavioral_zero_fp(tmp_path) -> None:
     assert obs.ips == []
     assert obs.domains == []
     assert evaluate_observables(benign, target_uri="file://clean.txt", feed=feed) == []
+
+
+def test_imphash_fuzzy_variant_and_builtin_online_providers(tmp_path) -> None:
+    import hashlib
+
+    imp = compute_pe_imphash(["KERNEL32.dll!VirtualAllocEx", "ADVAPI32.DLL!RegSetValueExA"])
+    expected_imp = hashlib.md5(b"kernel32.virtualallocex,advapi32.regsetvalueexa").hexdigest()
+    assert imp == expected_imp
+
+    # Fuzzy rolling-chunk similarity survives minor mid-payload mutations
+    base_buf = b"".join(
+        hashlib.sha256(f"block-{i}".encode("ascii")).digest() for i in range(256)
+    )  # 8192 bytes pseudo-realistic
+    mutated_buf = bytearray(base_buf)
+    mutated_buf[4000:4024] = b"X" * 24
+    fz_base = compute_fuzzy_hash(base_buf)
+    fz_mut = compute_fuzzy_hash(bytes(mutated_buf))
+    sim = fuzzy_similarity(fz_base, fz_mut)
+    assert sim >= 75
+
+    unrelated_buf = b"".join(
+        hashlib.sha256(f"other-{i}".encode("ascii")).digest() for i in range(256)
+    )
+    assert fuzzy_similarity(fz_base, compute_fuzzy_hash(unrelated_buf)) < 25
+
+    db_file = tmp_path / "variants.json"
+    db_file.write_text(
+        json.dumps(
+            {
+                "imphashes": {imp: {"label": "TestLoaderFamily", "severity": "medium"}},
+                "fuzzy_hashes": [{"fuzzy_hash": fz_base, "label": "MutatedDropper", "severity": "high"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    db = load_hash_database(db_file)
+    variant_hits = evaluate_variant_hashes(
+        imphash=imp,
+        fuzzy_hash=fz_mut,
+        target_uri="file://variant.exe",
+        hash_db=db,
+        min_similarity=70,
+    )
+    assert [f.rule_id for f in variant_hits] == ["IOC-004", "IOC-004"]
+
+    class ProviderHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            if "get_info" in body:
+                resp = {"query_status": "ok", "data": [{"signature": "SyntheticBazaarFamily"}]}
+            elif "search_hash" in body:
+                resp = {"query_status": "ok", "data": [{"malware_printable": "SyntheticThreatFox"}]}
+            else:
+                resp = {"query_status": "hash_not_found"}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            raw = json.dumps({"FileName": "notepad.exe", "SHA-256": "a" * 64}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), ProviderHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        sample_h = compute_bytes_hashes(b"sample-intel-check")
+
+        mb_hits = evaluate_file_hashes(
+            sample_h,
+            target_uri="file://mb.exe",
+            online_intel=OnlineIntelConfig(intel_url=f"{base}/api/v1/", provider="malwarebazaar", no_cache=True),
+        )
+        assert len(mb_hits) == 1 and mb_hits[0].evidence["label"] == "SyntheticBazaarFamily"
+
+        tf_hits = evaluate_file_hashes(
+            sample_h,
+            target_uri="file://tf.exe",
+            online_intel=OnlineIntelConfig(intel_url=f"{base}/api/v1/", provider="threatfox", no_cache=True),
+        )
+        assert len(tf_hits) == 1 and tf_hits[0].evidence["label"] == "SyntheticThreatFox"
+
+        # CIRCL NSRL match marks artifact known-good -> suppresses IOC-003 allowlist miss without IOC-002 FP!
+        allow_file = tmp_path / "empty_allowlist.json"
+        allow_file.write_text('{"files": {}}', encoding="utf-8")
+        nsrl_hits = evaluate_file_hashes(
+            sample_h,
+            target_uri="file://notepad.exe",
+            allowlist=load_allowlist(allow_file),
+            online_intel=OnlineIntelConfig(intel_url=f"{base}/lookup/sha256/", provider="circl-nsrl", no_cache=True),
+        )
+        assert nsrl_hits == []
+    finally:
+        server.shutdown()
+        server.server_close()

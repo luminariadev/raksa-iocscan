@@ -131,6 +131,7 @@ def test_pe_elf_macho_hardened_vs_suspicious() -> None:
     bad_rules = {h.rule_id for h in hits_bad}
     assert {"IOC-201", "IOC-203", "IOC-204", "IOC-205"} <= bad_rules
     assert rep_bad.compile_timestamp == 0
+    assert len(rep_bad.imphash) == 32
 
     clean_elf = _build_synthetic_elf64(rwx=False, exec_stack=False)
     _, elf_clean_hits = inspect_binary_and_heuristics(clean_elf, filename="app", target_uri="file://app")

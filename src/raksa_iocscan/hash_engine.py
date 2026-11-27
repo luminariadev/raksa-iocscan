@@ -1,4 +1,4 @@
-"""Streaming SHA-256/SHA-1/MD5 hashing, offline DBs, allowlists, and cached online intel."""
+"""Streaming SHA-256/SHA-1/MD5 hashing, fuzzy/Imphash similarity, offline DBs, and online intel."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,18 @@ from .schema import Finding, Severity, normalize_target_path, parse_severity
 DEFAULT_CHUNK_SIZE = 65536
 DEFAULT_CACHE_TTL_SECONDS = 6 * 3600
 
+SUPPORTED_INTEL_PROVIDERS = ("custom", "malwarebazaar", "threatfox", "circl-nsrl", "virustotal")
+
+_PROVIDER_DEFAULT_URLS: dict[str, str] = {
+    "malwarebazaar": "https://mb-api.abuse.ch/api/v1/",
+    "threatfox": "https://threatfox-api.abuse.ch/api/v1/",
+    "circl-nsrl": "https://hashlookup.circl.lu/lookup/sha256/",
+    "virustotal": "https://www.virustotal.com/api/v3/files/",
+}
+
 
 class HashEngineError(ValueError):
-    """Raised when hash database, allowlist manifest, or online query config is invalid."""
+    """Raised when hash database, allowlist manifest, fuzzy digest, or online query config is invalid."""
 
 
 @dataclass(slots=True)
@@ -49,7 +59,7 @@ class HashEntry:
 
     digest: str
     algo: str
-    list_kind: str  # "blocklist" or "watchlist"
+    list_kind: str  # "blocklist", "watchlist", "imphash", or "fuzzy"
     label: str = "Known indicator"
     severity: Severity = Severity.CRITICAL
     source: str = "local-db"
@@ -57,9 +67,11 @@ class HashEntry:
 
 @dataclass(slots=True)
 class HashDatabase:
-    """Indexed hash reputation database supporting SHA-256, SHA-1, and MD5."""
+    """Indexed hash reputation database supporting SHA-256, SHA-1, MD5, Imphash, and fuzzy shingles."""
 
     entries: dict[str, HashEntry] = field(default_factory=dict)
+    imphashes: dict[str, HashEntry] = field(default_factory=dict)
+    fuzzy_hashes: list[tuple[str, HashEntry]] = field(default_factory=list)
 
     def lookup(self, hashes: FileHashes) -> HashEntry | None:
         for digest in (hashes.sha256, hashes.sha1, hashes.md5):
@@ -73,7 +85,7 @@ class HashDatabase:
 class AllowlistManifest:
     """SHA-256 allowlist baseline for known-good files."""
 
-    entries: dict[str, str] = field(default_factory=dict)  # rel_path -> sha256
+    entries: dict[str, str] = field(default_factory=dict)
     valid_digests: set[str] = field(default_factory=set)
 
     def is_allowed(self, rel_path: str, sha256_hex: str) -> bool:
@@ -88,10 +100,19 @@ class AllowlistManifest:
 class OnlineIntelConfig:
     """Configuration for optional HTTPS/localhost hash lookup with TTL disk caching."""
 
-    intel_url: str
+    intel_url: str = ""
+    provider: str = "custom"
     cache_dir: Path | None = None
-    timeout: float = 4.0
+    timeout: float = 5.0
     no_cache: bool = False
+
+
+@dataclass(slots=True)
+class OnlineLookupResult:
+    """Result from querying an online threat intelligence or known-good NSRL endpoint."""
+
+    malicious_entry: HashEntry | None = None
+    known_good_label: str = ""
 
 
 def compute_file_hashes(path: Path | str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> FileHashes:
@@ -127,6 +148,79 @@ def compute_bytes_hashes(data: bytes) -> FileHashes:
     )
 
 
+def _build_gear_table() -> tuple[int, ...]:
+    vals: list[int] = []
+    state = 0x9E3779B9
+    for idx in range(256):
+        state = (state * 1664525 + 1013904223 + idx) & 0xFFFFFFFF
+        vals.append(state)
+    return tuple(vals)
+
+
+_GEAR_TABLE: tuple[int, ...] = _build_gear_table()
+
+
+def compute_fuzzy_hash(data: bytes) -> str:
+    """Compute pure-Python FastCDC Gear rolling-chunk fuzzy hash (`raksa-fzh1:<bits>:<shingles>`)."""
+    n = len(data)
+    if n == 0:
+        return "raksa-fzh1:5:"
+    if n <= 128:
+        single = f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
+        return f"raksa-fzh1:5:{single}"
+
+    # Target ~64 content-defined chunks with FastCDC Gear boundaries (32-byte bounded window memory).
+    target = max(64, n // 64)
+    bits = max(6, min(11, (target - 1).bit_length()))
+    mask = (1 << bits) - 1
+
+    shingles = _extract_cdc_shingles(data, mask)
+    if len(shingles) < 6 and bits > 6:
+        bits = 6
+        shingles = _extract_cdc_shingles(data, (1 << bits) - 1)
+
+    ordered = sorted(shingles)[:96]
+    return f"raksa-fzh1:{bits}:{','.join(ordered)}"
+
+
+def _extract_cdc_shingles(data: bytes, mask: int) -> set[str]:
+    table = _GEAR_TABLE
+    shingles: set[str] = set()
+    start = 0
+    rolling = 0
+    n = len(data)
+    min_chunk = max(24, (mask + 1) // 4)
+    max_chunk = (mask + 1) * 4
+    for i, b in enumerate(data):
+        rolling = ((rolling << 1) + table[b]) & 0xFFFFFFFF
+        chunk_len = i - start + 1
+        if chunk_len >= min_chunk and ((rolling & mask) == 0 or chunk_len >= max_chunk):
+            shingles.add(f"{zlib.crc32(data[start : i + 1]) & 0xFFFFFFFF:08x}")
+            start = i + 1
+            rolling = 0
+            if len(shingles) >= 128:
+                break
+    if start < n and len(shingles) < 128:
+        shingles.add(f"{zlib.crc32(data[start:n]) & 0xFFFFFFFF:08x}")
+    return shingles
+
+
+def fuzzy_similarity(hash_a: str, hash_b: str) -> int:
+    """Return 0-100 Sorensen-Dice similarity percentage between two `raksa-fzh1` fuzzy hashes."""
+    if not hash_a.startswith("raksa-fzh1:") or not hash_b.startswith("raksa-fzh1:"):
+        return 0
+    parts_a = hash_a.split(":", 2)
+    parts_b = hash_b.split(":", 2)
+    if len(parts_a) != 3 or len(parts_b) != 3:
+        return 0
+    set_a = {s for s in parts_a[2].split(",") if s}
+    set_b = {s for s in parts_b[2].split(",") if s}
+    if not set_a or not set_b:
+        return 0
+    overlap = len(set_a & set_b)
+    return round((200 * overlap) / (len(set_a) + len(set_b)))
+
+
 def detect_hash_algo(digest: str) -> str | None:
     """Infer digest algorithm from hex length."""
     cleaned = digest.strip().lower()
@@ -142,7 +236,7 @@ def detect_hash_algo(digest: str) -> str | None:
 
 
 def load_hash_database(path: Path | str) -> HashDatabase:
-    """Load blocklist/watchlist hashes from JSON, CSV, or line-delimited text."""
+    """Load blocklist, watchlist, Imphash, and fuzzy hashes from JSON, CSV, or plain text."""
     db_path = Path(path)
     try:
         raw = db_path.read_text(encoding="utf-8")
@@ -187,7 +281,6 @@ def load_hash_database(path: Path | str) -> HashDatabase:
             )
         return db
 
-    # Plain-text: "<hash>" or "<hash> <label>" or "<hash>,<label>"
     for line in raw.splitlines():
         cleaned = line.strip()
         if not cleaned or cleaned.startswith("#"):
@@ -226,6 +319,41 @@ def _ingest_json_hash_payload(db: HashDatabase, payload: Any, origin: str) -> No
             if not isinstance(items, list):
                 raise HashEngineError(f"hash DB {origin}: '{key}' must be a JSON array")
             _ingest_hash_list(db, items, list_kind=kind, default_sev=sev, origin=origin)
+
+    imphashes = payload.get("imphashes")
+    if isinstance(imphashes, dict):
+        for imp_hex, meta in imphashes.items():
+            d = str(imp_hex).strip().lower()
+            if detect_hash_algo(d) != "md5":
+                continue
+            label = str(meta.get("label") if isinstance(meta, dict) else meta or "Malware family Imphash")
+            sev = _safe_severity(str(meta.get("severity") if isinstance(meta, dict) else ""), Severity.MEDIUM)
+            db.imphashes[d] = HashEntry(digest=d, algo="imphash", list_kind="imphash", label=label, severity=sev, source=Path(origin).name)
+    elif isinstance(imphashes, list):
+        for item in imphashes:
+            if isinstance(item, str) and detect_hash_algo(item) == "md5":
+                d = item.strip().lower()
+                db.imphashes[d] = HashEntry(digest=d, algo="imphash", list_kind="imphash", label="Flagged PE Imphash", severity=Severity.MEDIUM, source=Path(origin).name)
+            elif isinstance(item, dict):
+                d = str(item.get("imphash") or item.get("hash") or "").strip().lower()
+                if detect_hash_algo(d) != "md5":
+                    continue
+                label = str(item.get("label") or item.get("family") or "Flagged PE Imphash")
+                sev = _safe_severity(str(item.get("severity") or ""), Severity.MEDIUM)
+                db.imphashes[d] = HashEntry(digest=d, algo="imphash", list_kind="imphash", label=label, severity=sev, source=Path(origin).name)
+
+    fuzzy_items = payload.get("fuzzy_hashes")
+    if isinstance(fuzzy_items, list):
+        for item in fuzzy_items:
+            if isinstance(item, str) and item.startswith("raksa-fzh1:"):
+                db.fuzzy_hashes.append((item, HashEntry(digest=item[:24], algo="fuzzy", list_kind="fuzzy", label="Fuzzy variant match", severity=Severity.MEDIUM, source=Path(origin).name)))
+            elif isinstance(item, dict):
+                fz = str(item.get("fuzzy_hash") or item.get("hash") or "").strip()
+                if not fz.startswith("raksa-fzh1:"):
+                    continue
+                label = str(item.get("label") or item.get("family") or "Fuzzy variant match")
+                sev = _safe_severity(str(item.get("severity") or ""), Severity.MEDIUM)
+                db.fuzzy_hashes.append((fz, HashEntry(digest=fz[:24], algo="fuzzy", list_kind="fuzzy", label=label, severity=sev, source=Path(origin).name)))
 
 
 def _ingest_hash_list(
@@ -360,12 +488,22 @@ def default_cache_dir() -> Path:
     return base
 
 
-def query_online_hash_feed(sha256_hex: str, config: OnlineIntelConfig) -> HashEntry | None:
-    """Query a user-configured HTTPS/localhost JSON hash reputation endpoint with 6h TTL disk cache."""
-    url = validate_intel_url(config.intel_url)
+def query_online_provider(sha256_hex: str, config: OnlineIntelConfig) -> OnlineLookupResult:
+    """Query hash-only threat intel or NSRL allowlist provider with 6h TTL disk caching."""
+    provider = config.provider.strip().lower() or "custom"
+    if provider not in SUPPORTED_INTEL_PROVIDERS:
+        raise HashEngineError(
+            f"unsupported online provider {config.provider!r}: expected one of {', '.join(SUPPORTED_INTEL_PROVIDERS)}"
+        )
+
+    raw_url = config.intel_url.strip() or _PROVIDER_DEFAULT_URLS.get(provider, "")
+    if not raw_url:
+        raise HashEngineError(f"online provider {provider!r} requires --intel-url")
+    url = validate_intel_url(raw_url)
+
     cache_root = config.cache_dir or default_cache_dir()
     cache_root.mkdir(parents=True, exist_ok=True)
-    cache_key = hashlib.sha256(f"{url}|{sha256_hex.lower()}".encode("utf-8")).hexdigest()[:24]
+    cache_key = hashlib.sha256(f"{provider}|{url}|{sha256_hex.lower()}".encode("utf-8")).hexdigest()[:24]
     cache_file = cache_root / f"hash_{cache_key}.json"
 
     if not config.no_cache and cache_file.is_file():
@@ -373,27 +511,32 @@ def query_online_hash_feed(sha256_hex: str, config: OnlineIntelConfig) -> HashEn
         if age <= DEFAULT_CACHE_TTL_SECONDS:
             try:
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                return _entry_from_online_json(sha256_hex, cached, source=url)
+                return _parse_provider_payload(provider, sha256_hex, cached, source=url)
             except (OSError, json.JSONDecodeError):
                 pass
 
-    sep = "&" if "?" in url else "?"
-    req_url = f"{url}{sep}sha256={urllib.parse.quote(sha256_hex.lower())}"
-    req = urllib.request.Request(
-        req_url,
-        headers={"Accept": "application/json", "User-Agent": "raksa-iocscan/0.1.0"},
-        method="GET",
-    )
+    digest = sha256_hex.lower()
+    req = _build_provider_request(provider, url, digest)
     try:
         with urllib.request.urlopen(req, timeout=config.timeout) as resp:
             raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and provider in ("circl-nsrl", "virustotal"):
+            payload: dict[str, Any] = {"not_found": True}
+            if not config.no_cache:
+                try:
+                    cache_file.write_text(json.dumps(payload), encoding="utf-8")
+                except OSError:
+                    pass
+            return OnlineLookupResult()
+        raise HashEngineError(f"online {provider} lookup HTTP {exc.code}: {exc.reason}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise HashEngineError(f"online hash lookup failed for {req_url}: {exc}") from exc
+        raise HashEngineError(f"online {provider} lookup failed for {url}: {exc}") from exc
 
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise HashEngineError(f"online hash endpoint returned invalid JSON: {exc}") from exc
+        raise HashEngineError(f"online {provider} endpoint returned invalid JSON: {exc}") from exc
 
     if not config.no_cache and isinstance(payload, dict):
         try:
@@ -401,24 +544,131 @@ def query_online_hash_feed(sha256_hex: str, config: OnlineIntelConfig) -> HashEn
         except OSError:
             pass
 
-    return _entry_from_online_json(sha256_hex, payload, source=url)
+    return _parse_provider_payload(provider, digest, payload, source=url)
 
 
-def _entry_from_online_json(sha256_hex: str, payload: Any, source: str) -> HashEntry | None:
-    if not isinstance(payload, dict):
-        return None
+def query_online_hash_feed(sha256_hex: str, config: OnlineIntelConfig) -> HashEntry | None:
+    """Backward-compatible wrapper returning malicious HashEntry when present."""
+    return query_online_provider(sha256_hex, config).malicious_entry
+
+
+def _build_provider_request(provider: str, url: str, sha256_hex: str) -> urllib.request.Request:
+    base_headers = {"Accept": "application/json", "User-Agent": "raksa-iocscan/0.2.0"}
+    if provider == "malwarebazaar":
+        body = urllib.parse.urlencode({"query": "get_info", "hash": sha256_hex}).encode("utf-8")
+        headers = {**base_headers, "Content-Type": "application/x-www-form-urlencoded"}
+        auth_key = os.environ.get("RAKSA_MB_AUTH_KEY", "").strip()
+        if auth_key:
+            headers["Auth-Key"] = auth_key
+        return urllib.request.Request(url, data=body, headers=headers, method="POST")
+
+    if provider == "threatfox":
+        body = json.dumps({"query": "search_hash", "hash": sha256_hex}).encode("utf-8")
+        return urllib.request.Request(
+            url,
+            data=body,
+            headers={**base_headers, "Content-Type": "application/json"},
+            method="POST",
+        )
+
+    if provider == "circl-nsrl":
+        req_url = url.rstrip("/") + "/" + urllib.parse.quote(sha256_hex)
+        return urllib.request.Request(req_url, headers=base_headers, method="GET")
+
+    if provider == "virustotal":
+        api_key = os.environ.get("VT_API_KEY", "").strip()
+        if not api_key:
+            raise HashEngineError("virustotal provider requires VT_API_KEY environment variable")
+        req_url = url.rstrip("/") + "/" + urllib.parse.quote(sha256_hex)
+        return urllib.request.Request(req_url, headers={**base_headers, "x-apikey": api_key}, method="GET")
+
+    sep = "&" if "?" in url else "?"
+    req_url = f"{url}{sep}sha256={urllib.parse.quote(sha256_hex)}"
+    return urllib.request.Request(req_url, headers=base_headers, method="GET")
+
+
+def _parse_provider_payload(
+    provider: str,
+    sha256_hex: str,
+    payload: Any,
+    source: str,
+) -> OnlineLookupResult:
+    if not isinstance(payload, dict) or payload.get("not_found"):
+        return OnlineLookupResult()
+
+    if provider == "circl-nsrl":
+        known = str(payload.get("FileName") or payload.get("ProductName") or "").strip()
+        if known or payload.get("SHA-256"):
+            return OnlineLookupResult(known_good_label=known or "CIRCL NSRL verified artifact")
+        return OnlineLookupResult()
+
+    if provider == "malwarebazaar":
+        if payload.get("query_status") != "ok":
+            return OnlineLookupResult()
+        rows = payload.get("data") or []
+        first = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+        sig = str(first.get("signature") or first.get("file_type") or "MalwareBazaar match")
+        return OnlineLookupResult(
+            malicious_entry=HashEntry(
+                digest=sha256_hex,
+                algo="sha256",
+                list_kind="watchlist",
+                label=sig,
+                severity=Severity.HIGH,
+                source="malwarebazaar",
+            )
+        )
+
+    if provider == "threatfox":
+        if payload.get("query_status") != "ok":
+            return OnlineLookupResult()
+        rows = payload.get("data") or []
+        first = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+        fam = str(first.get("malware_printable") or first.get("malware") or "ThreatFox match")
+        return OnlineLookupResult(
+            malicious_entry=HashEntry(
+                digest=sha256_hex,
+                algo="sha256",
+                list_kind="watchlist",
+                label=fam,
+                severity=Severity.HIGH,
+                source="threatfox",
+            )
+        )
+
+    if provider == "virustotal":
+        attrs = ((payload.get("data") or {}) if isinstance(payload.get("data"), dict) else {}).get("attributes") or {}
+        stats = attrs.get("last_analysis_stats") if isinstance(attrs, dict) else {}
+        mal_count = int((stats or {}).get("malicious") or 0)
+        if mal_count <= 0:
+            return OnlineLookupResult()
+        label = str(((attrs.get("popular_threat_classification") or {}).get("suggested_threat_label")) or f"VirusTotal {mal_count} detections")
+        sev = Severity.CRITICAL if mal_count >= 5 else Severity.HIGH
+        return OnlineLookupResult(
+            malicious_entry=HashEntry(
+                digest=sha256_hex,
+                algo="sha256",
+                list_kind="watchlist",
+                label=label,
+                severity=sev,
+                source="virustotal",
+            )
+        )
+
     matched = bool(payload.get("matched") or payload.get("malicious") or payload.get("found"))
     if not matched:
-        return None
+        return OnlineLookupResult()
     sev = _safe_severity(str(payload.get("severity") or "high"), default=Severity.HIGH)
     label = str(payload.get("label") or payload.get("family") or "Online threat feed match").strip()
-    return HashEntry(
-        digest=sha256_hex.lower(),
-        algo="sha256",
-        list_kind="watchlist",
-        label=label,
-        severity=sev,
-        source=str(payload.get("source") or source),
+    return OnlineLookupResult(
+        malicious_entry=HashEntry(
+            digest=sha256_hex,
+            algo="sha256",
+            list_kind="watchlist",
+            label=label,
+            severity=sev,
+            source=str(payload.get("source") or source),
+        )
     )
 
 
@@ -468,9 +718,13 @@ def evaluate_file_hashes(
                 )
             )
 
+    known_good_nsrl = False
     if online_intel is not None:
-        online_hit = query_online_hash_feed(hashes.sha256, online_intel)
-        if online_hit is not None:
+        res = query_online_provider(hashes.sha256, online_intel)
+        if res.known_good_label:
+            known_good_nsrl = True
+        if res.malicious_entry is not None:
+            online_hit = res.malicious_entry
             findings.append(
                 Finding(
                     id=f"ioc-002-online-{short_hash}",
@@ -492,7 +746,9 @@ def evaluate_file_hashes(
                 )
             )
 
-    if allowlist is not None and not allowlist.is_allowed(rel_path or Path(target_uri).name, hashes.sha256):
+    if allowlist is not None and not known_good_nsrl and not allowlist.is_allowed(
+        rel_path or Path(target_uri).name, hashes.sha256
+    ):
         findings.append(
             Finding(
                 id=f"ioc-003-{short_hash}",
@@ -513,6 +769,72 @@ def evaluate_file_hashes(
                 mitre_d3fend="D3-AL",
             )
         )
+
+    return findings
+
+
+def evaluate_variant_hashes(
+    *,
+    imphash: str = "",
+    fuzzy_hash: str = "",
+    target_uri: str,
+    hash_db: HashDatabase | None = None,
+    min_similarity: int = 70,
+) -> list[Finding]:
+    """Match PE Imphash or fuzzy chunk hash similarity against known threat family signatures (IOC-004)."""
+    if hash_db is None:
+        return []
+
+    findings: list[Finding] = []
+    t_hash = hashlib.sha256(target_uri.encode("utf-8")).hexdigest()[:8]
+
+    if imphash and imphash.lower() in hash_db.imphashes:
+        hit = hash_db.imphashes[imphash.lower()]
+        findings.append(
+            Finding(
+                id=f"ioc-004-imp-{t_hash}",
+                rule_id="IOC-004",
+                module="hash",
+                severity=hit.severity,
+                title=f"PE Imphash matches flagged family: {hit.label}",
+                description=f"PE import hash {imphash.lower()} matched {hit.label!r} in {hit.source}.",
+                target=target_uri,
+                evidence={"match_type": "imphash", "imphash": imphash.lower(), "label": hit.label, "source": hit.source},
+                remediation="Triage binary variant alongside known samples sharing the same import structure.",
+                mitre_d3fend="D3-FH",
+            )
+        )
+
+    if fuzzy_hash and hash_db.fuzzy_hashes:
+        best_sim = 0
+        best_entry: HashEntry | None = None
+        for known_fz, entry in hash_db.fuzzy_hashes:
+            sim = fuzzy_similarity(fuzzy_hash, known_fz)
+            if sim >= min_similarity and sim > best_sim:
+                best_sim = sim
+                best_entry = entry
+        if best_entry is not None:
+            findings.append(
+                Finding(
+                    id=f"ioc-004-fzh-{t_hash}",
+                    rule_id="IOC-004",
+                    module="hash",
+                    severity=best_entry.severity,
+                    title=f"Fuzzy hash similarity ({best_sim}%) matches {best_entry.label}",
+                    description=(
+                        f"Artifact chunk similarity ({best_sim}% >= {min_similarity}%) matches {best_entry.label!r}."
+                    ),
+                    target=target_uri,
+                    evidence={
+                        "match_type": "fuzzy_hash",
+                        "similarity_pct": best_sim,
+                        "label": best_entry.label,
+                        "source": best_entry.source,
+                    },
+                    remediation="Quarantine variant and inspect structural differences against the matched family sample.",
+                    mitre_d3fend="D3-FH",
+                )
+            )
 
     return findings
 

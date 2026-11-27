@@ -135,6 +135,7 @@ class BinaryReport:
     entropy: float
     sections: list[BinarySectionInfo] = field(default_factory=list)
     imports: list[str] = field(default_factory=list)
+    imphash: str = ""
     hardening: dict[str, Any] = field(default_factory=dict)
     overlay_size: int = 0
     compile_timestamp: int | None = None
@@ -146,10 +147,33 @@ class BinaryReport:
             "entropy": round(self.entropy, 4),
             "sections": [s.to_dict() for s in self.sections],
             "imports": self.imports[:64],
+            "imphash": self.imphash,
             "hardening": self.hardening,
             "overlay_size": self.overlay_size,
             "compile_timestamp": self.compile_timestamp,
         }
+
+
+def compute_pe_imphash(imports: list[str]) -> str:
+    """Compute canonical PE import hash (lowercase dll.func list MD5)."""
+    if not imports:
+        return ""
+    normalized: list[str] = []
+    for entry in imports:
+        if "!" not in entry:
+            continue
+        dll_raw, fn_raw = entry.split("!", 1)
+        dll_low = dll_raw.strip().lower()
+        for ext in (".dll", ".ocx", ".sys"):
+            if dll_low.endswith(ext):
+                dll_low = dll_low[: -len(ext)]
+                break
+        fn_low = fn_raw.strip().lower()
+        if dll_low and fn_low:
+            normalized.append(f"{dll_low}.{fn_low}")
+    if not normalized:
+        return ""
+    return hashlib.md5(",".join(normalized).encode("ascii", errors="ignore")).hexdigest()
 
 
 def shannon_entropy(data: bytes) -> float:
@@ -423,6 +447,7 @@ def _analyze_pe(data: bytes, report: BinaryReport, target_uri: str, t_hash: str)
     # Parse PE Import Directory (DLLs + imported functions)
     imports = _parse_pe_imports(data, import_rva, sec_tuples, is_pe32_plus)
     report.imports = imports
+    report.imphash = compute_pe_imphash(imports)
     risky_hits = sorted({api for sym in imports for api in _PE_INJECTION_APIS if sym.endswith(f"!{api}") or sym == api})
     if len(risky_hits) >= 2:
         findings.append(
