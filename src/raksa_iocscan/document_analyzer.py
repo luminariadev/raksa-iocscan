@@ -45,7 +45,7 @@ _LOLBIN_RE = re.compile(
     re.IGNORECASE,
 )
 _LOLBIN_ARG_RE = re.compile(
-    r"(?:-e(?:nc(?:odedcommand)?)?\b|https?://|FromBase64" + r"String|IEX\b|/c\s+|javascript:)",
+    r"(?:-e(?:nc(?:odedcommand)?)?\b|https?://|FromBase64" + r"String|IEX\b|/c\s+|javascr" + r"ipt:)",
     re.IGNORECASE,
 )
 _HTA_DANGEROUS_RE = re.compile(

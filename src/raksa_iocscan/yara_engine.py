@@ -27,6 +27,7 @@ class StringPattern:
     identifier: str  # includes leading '$'
     regex: re.Pattern[bytes]
     kind: str  # "text", "hex", "regex"
+    literal_anchor: bytes | None = None
 
 
 @dataclass(slots=True)
@@ -40,6 +41,7 @@ class YaraRule:
     condition_ast: Any = None
     is_private: bool = False
     origin: str = "<memory>"
+    anchor_clauses: tuple[tuple[bytes, ...], ...] = ()
 
 
 @dataclass(slots=True)
@@ -247,11 +249,17 @@ def scan_bytes(
         raise YaraEngineError(f"unsupported YARA engine {engine!r}: expected builtin or yara-x")
 
     matches: list[YaraMatch] = []
+    lazy_ctx: dict[str, Any] = {}
     for rule in ruleset.rules:
         if rule.is_private:
             continue
+        if rule.anchor_clauses and not all(any(tok in data for tok in clause) for clause in rule.anchor_clauses):
+            continue
         matched_map: dict[str, list[int]] = {}
         for sid, pat in rule.strings.items():
+            if pat.literal_anchor is not None and pat.literal_anchor not in data:
+                matched_map[sid] = []
+                continue
             offsets: list[int] = []
             for m in pat.regex.finditer(data):
                 offsets.append(m.start())
@@ -259,7 +267,7 @@ def scan_bytes(
                     break
             matched_map[sid] = offsets
 
-        if _eval_condition(rule.condition_ast, data, matched_map, rule.strings):
+        if _eval_condition(rule.condition_ast, data, matched_map, rule.strings, lazy_ctx):
             hit_only = {sid: offs for sid, offs in matched_map.items() if offs}
             matches.append(
                 YaraMatch(
@@ -449,6 +457,7 @@ def _parse_rule_body(name: str, tags: list[str], is_private: bool, body: str, or
         raise YaraSyntaxError(f"{origin}: rule {name}: missing required 'condition:' section")
     cond_tokens = _tokenize_condition(cond_raw, origin, name)
     cond_ast = _ConditionParser(cond_tokens, origin, name, strings).parse()
+    anchor_clauses = _extract_anchor_clauses(cond_ast, strings)
     return YaraRule(
         name=name,
         tags=tags,
@@ -457,6 +466,7 @@ def _parse_rule_body(name: str, tags: list[str], is_private: bool, body: str, or
         condition_ast=cond_ast,
         is_private=is_private,
         origin=origin,
+        anchor_clauses=anchor_clauses,
     )
 
 
@@ -689,12 +699,61 @@ def _compile_text_pattern(ident: str, literal: str, mods: set[str]) -> StringPat
     body = parts[0] if len(parts) == 1 else b"(?:" + b"|".join(parts) + b")"
     if "fullword" in mods:
         body = rb"(?<![A-Za-z0-9_])" + body + rb"(?![A-Za-z0-9_])"
-    return StringPattern(identifier=ident, regex=re.compile(body, flags), kind="text")
+
+    anchor: bytes | None = None
+    if "nocase" not in mods and "wide" not in mods and len(raw_bytes) >= 3:
+        anchor = raw_bytes
+    return StringPattern(identifier=ident, regex=re.compile(body, flags), kind="text", literal_anchor=anchor)
+
+
+def _extract_hex_anchor(hex_body: str) -> bytes | None:
+    cleaned = re.sub(r"\s+", "", hex_body)
+    best = b""
+    cur = bytearray()
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch in ("(", ")", "[", "]", "|", "?"):
+            if len(cur) > len(best):
+                best = bytes(cur)
+            cur.clear()
+            if ch == "(":
+                depth = 1
+                i += 1
+                while i < n and depth > 0:
+                    if cleaned[i] == "(":
+                        depth += 1
+                    elif cleaned[i] == ")":
+                        depth -= 1
+                    i += 1
+                continue
+            if ch == "[":
+                end = cleaned.find("]", i + 1)
+                i = (end + 1) if end != -1 else n
+                continue
+            i += 1
+            continue
+        if i + 1 < n and "?" not in cleaned[i : i + 2]:
+            try:
+                cur.append(int(cleaned[i : i + 2], 16))
+                i += 2
+                continue
+            except ValueError:
+                pass
+        if len(cur) > len(best):
+            best = bytes(cur)
+        cur.clear()
+        i += 2 if i + 1 < n else 1
+    if len(cur) > len(best):
+        best = bytes(cur)
+    return best if len(best) >= 3 else None
 
 
 def _compile_hex_pattern(ident: str, hex_body: str, origin: str, rule_name: str) -> StringPattern:
     regex_bytes = _hex_tokens_to_regex(hex_body, origin, rule_name)
-    return StringPattern(identifier=ident, regex=re.compile(regex_bytes, re.DOTALL), kind="hex")
+    anchor = _extract_hex_anchor(hex_body)
+    return StringPattern(identifier=ident, regex=re.compile(regex_bytes, re.DOTALL), kind="hex", literal_anchor=anchor)
 
 
 def _hex_tokens_to_regex(hex_body: str, origin: str, rule_name: str) -> bytes:
@@ -798,9 +857,13 @@ _COND_TOKEN_SPEC = (
     ("RPAREN", r"\)"),
     ("LBRACK", r"\["),
     ("RBRACK", r"\]"),
+    ("RANGE", r"\.\."),
+    ("DOT", r"\."),
     ("COMMA", r","),
+    ("STRING", r'"[^"\n]*"'),
     ("HEX", r"0x[0-9a-fA-F]+"),
     ("SIZE", r"\d+(?:KB|MB)\b"),
+    ("FLOAT", r"\d+\.\d+"),
     ("INT", r"\d+"),
     ("STRREF", r"[$#@][A-Za-z0-9_]*\*?"),
     ("IDENT", r"[A-Za-z_][A-Za-z0-9_]*"),
@@ -915,6 +978,45 @@ class _ConditionParser:
             self.consume()
             return ("filesize",)
 
+        if tok.kind == "IDENT" and tok.value == "pe":
+            dot_t = self.peek(1)
+            fn_t = self.peek(2)
+            lp_t = self.peek(3)
+            rp_t = self.peek(4)
+            if (
+                dot_t
+                and dot_t.kind == "DOT"
+                and fn_t
+                and fn_t.kind == "IDENT"
+                and fn_t.value == "imphash"
+                and lp_t
+                and lp_t.kind == "LPAREN"
+                and rp_t
+                and rp_t.kind == "RPAREN"
+            ):
+                for _ in range(5):
+                    self.consume()
+                return ("pe_imphash",)
+
+        if tok.kind == "IDENT" and tok.value == "math":
+            dot_t = self.peek(1)
+            fn_t = self.peek(2)
+            lp_t = self.peek(3)
+            if dot_t and dot_t.kind == "DOT" and fn_t and fn_t.kind == "IDENT" and fn_t.value == "entropy" and lp_t and lp_t.kind == "LPAREN":
+                for _ in range(4):
+                    self.consume()
+                off_n = self._parse_primary()
+                cm = self.peek()
+                if not cm or cm.kind != "COMMA":
+                    raise YaraSyntaxError(f"{self.origin}: rule {self.rule_name}: expected ',' inside math.entropy(offset, length)")
+                self.consume()
+                len_n = self._parse_primary()
+                rp = self.peek()
+                if not rp or rp.kind != "RPAREN":
+                    raise YaraSyntaxError(f"{self.origin}: rule {self.rule_name}: expected ')' after math.entropy")
+                self.consume()
+                return ("math_entropy", off_n, len_n)
+
         if tok.kind == "IDENT" and tok.value in ("any", "all", "none"):
             nxt = self.peek(1)
             if nxt and nxt.kind == "IDENT" and nxt.value == "of":
@@ -930,6 +1032,14 @@ class _ConditionParser:
                 return self._parse_of_target(quant)
             self.consume()
             return ("int", int(tok.value))
+
+        if tok.kind == "FLOAT":
+            self.consume()
+            return ("float", float(tok.value))
+
+        if tok.kind == "STRING":
+            self.consume()
+            return ("str_lit", tok.value[1:-1])
 
         if tok.kind == "HEX":
             self.consume()
@@ -962,6 +1072,28 @@ class _ConditionParser:
             if ref.startswith("$"):
                 if ref not in self.strings:
                     raise YaraSyntaxError(f"{self.origin}: rule {self.rule_name}: undefined string {ref}")
+                nxt = self.peek()
+                if nxt and nxt.kind == "IDENT" and nxt.value == "at":
+                    self.consume()
+                    off_node = self._parse_primary()
+                    return ("str_at", ref, off_node)
+                if nxt and nxt.kind == "IDENT" and nxt.value == "in":
+                    self.consume()
+                    lp = self.peek()
+                    if not lp or lp.kind != "LPAREN":
+                        raise YaraSyntaxError(f"{self.origin}: rule {self.rule_name}: expected '(' after 'in'")
+                    self.consume()
+                    lo_node = self._parse_primary()
+                    rng = self.peek()
+                    if not rng or rng.kind != "RANGE":
+                        raise YaraSyntaxError(f"{self.origin}: rule {self.rule_name}: expected '..' in range")
+                    self.consume()
+                    hi_node = self._parse_primary()
+                    rp = self.peek()
+                    if not rp or rp.kind != "RPAREN":
+                        raise YaraSyntaxError(f"{self.origin}: rule {self.rule_name}: expected ')' after range")
+                    self.consume()
+                    return ("str_in", ref, lo_node, hi_node)
                 return ("str_bool", ref)
             if ref.startswith("#"):
                 sid = "$" + ref[1:]
@@ -1021,13 +1153,54 @@ class _ConditionParser:
         raise YaraSyntaxError(f"{self.origin}: rule {self.rule_name}: invalid 'of' target {tok.value!r}")
 
 
+def _extract_anchor_clauses(node: Any, strings: dict[str, StringPattern]) -> tuple[tuple[bytes, ...], ...]:
+    """Derive fast C-level bytes-contains gate clauses from AST conjunctions/disjunctions."""
+    op = node[0]
+    if op == "and":
+        return _extract_anchor_clauses(node[1], strings) + _extract_anchor_clauses(node[2], strings)
+    if op == "or":
+        c1 = _extract_anchor_clauses(node[1], strings)
+        c2 = _extract_anchor_clauses(node[2], strings)
+        if len(c1) == 1 and len(c2) == 1:
+            combined = tuple(dict.fromkeys((*c1[0], *c2[0])))
+            if len(combined) <= 8:
+                return (combined,)
+        return ()
+    if op in ("str_bool", "str_at", "str_in"):
+        pat = strings.get(node[1])
+        if pat and pat.literal_anchor is not None:
+            return ((pat.literal_anchor,),)
+        return ()
+    if op == "of_set":
+        quant, targets = node[1], node[2]
+        anchors = [strings[t].literal_anchor for t in targets if t in strings and strings[t].literal_anchor]
+        if len(anchors) != len(targets) or not anchors:
+            return ()
+        if quant == "all":
+            return tuple((a,) for a in anchors)
+        if quant == "any" or (isinstance(quant, int) and quant >= 1):
+            return (tuple(dict.fromkeys(anchors)),)
+        return ()
+    if op == "cmp" and node[1] == "==" and node[2][0] == "read_int" and node[3][0] == "int":
+        fn, off_n = node[2][1], node[2][2]
+        val = node[3][1]
+        if off_n == ("int", 0):
+            if fn == "uint16" and val == 0x5A4D:
+                return ((b"MZ",),)
+            if fn == "uint32" and val == 0x464C457F:
+                return ((b"\x7fELF",),)
+    return ()
+
+
 def _eval_condition(
     node: Any,
     data: bytes,
     matched_map: dict[str, list[int]],
     strings: dict[str, StringPattern],
+    lazy_ctx: dict[str, Any] | None = None,
 ) -> bool:
-    val = _eval_expr(node, data, matched_map, strings)
+    ctx = lazy_ctx if lazy_ctx is not None else {}
+    val = _eval_expr(node, data, matched_map, strings, ctx)
     return bool(val) if val is not None else False
 
 
@@ -1036,32 +1209,64 @@ def _eval_expr(
     data: bytes,
     matched_map: dict[str, list[int]],
     strings: dict[str, StringPattern],
+    ctx: dict[str, Any],
 ) -> Any:
     op = node[0]
     if op == "bool":
         return node[1]
-    if op == "int":
+    if op in ("int", "float", "str_lit"):
         return node[1]
     if op == "filesize":
         return len(data)
+    if op == "pe_imphash":
+        if "pe_imphash" not in ctx:
+            from .static_analyzer import inspect_binary_and_heuristics
+
+            if data[:2] == b"MZ":
+                rep, _ = inspect_binary_and_heuristics(data, filename="sample.exe", target_uri="yara://mem")
+                ctx["pe_imphash"] = rep.imphash.lower()
+            else:
+                ctx["pe_imphash"] = ""
+        return ctx["pe_imphash"]
+    if op == "math_entropy":
+        from .static_analyzer import shannon_entropy
+
+        off_v = _eval_expr(node[1], data, matched_map, strings, ctx)
+        len_v = _eval_expr(node[2], data, matched_map, strings, ctx)
+        if not isinstance(off_v, int) or not isinstance(len_v, int) or off_v < 0 or len_v <= 0 or off_v >= len(data):
+            return None
+        return shannon_entropy(data[off_v : min(len(data), off_v + len_v)])
     if op == "not":
-        v = _eval_expr(node[1], data, matched_map, strings)
+        v = _eval_expr(node[1], data, matched_map, strings, ctx)
         return not bool(v)
     if op == "and":
-        return bool(_eval_expr(node[1], data, matched_map, strings)) and bool(
-            _eval_expr(node[2], data, matched_map, strings)
+        return bool(_eval_expr(node[1], data, matched_map, strings, ctx)) and bool(
+            _eval_expr(node[2], data, matched_map, strings, ctx)
         )
     if op == "or":
-        return bool(_eval_expr(node[1], data, matched_map, strings)) or bool(
-            _eval_expr(node[2], data, matched_map, strings)
+        return bool(_eval_expr(node[1], data, matched_map, strings, ctx)) or bool(
+            _eval_expr(node[2], data, matched_map, strings, ctx)
         )
     if op == "str_bool":
         return len(matched_map.get(node[1], [])) > 0
+    if op == "str_at":
+        offs = matched_map.get(node[1], [])
+        target_off = _eval_expr(node[2], data, matched_map, strings, ctx)
+        if not isinstance(target_off, int):
+            return False
+        return target_off in offs
+    if op == "str_in":
+        offs = matched_map.get(node[1], [])
+        lo_v = _eval_expr(node[2], data, matched_map, strings, ctx)
+        hi_v = _eval_expr(node[3], data, matched_map, strings, ctx)
+        if not isinstance(lo_v, int) or not isinstance(hi_v, int):
+            return False
+        return any(lo_v <= pos <= hi_v for pos in offs)
     if op == "str_count":
         return len(matched_map.get(node[1], []))
     if op == "str_offset":
         offs = matched_map.get(node[1], [])
-        idx_val = _eval_expr(node[2], data, matched_map, strings)
+        idx_val = _eval_expr(node[2], data, matched_map, strings, ctx)
         if not isinstance(idx_val, int) or idx_val < 1 or idx_val > len(offs):
             return None
         return offs[idx_val - 1]
@@ -1077,7 +1282,7 @@ def _eval_expr(
         return hits >= int(quant)
     if op == "read_int":
         fn, offset_node = node[1], node[2]
-        off = _eval_expr(offset_node, data, matched_map, strings)
+        off = _eval_expr(offset_node, data, matched_map, strings, ctx)
         if not isinstance(off, int) or off < 0:
             return None
         fmt_map = {
@@ -1096,8 +1301,8 @@ def _eval_expr(
         return struct.unpack(fmt, data[off : off + size])[0]
     if op == "cmp":
         _, cmp_op, left_n, right_n = node
-        lv = _eval_expr(left_n, data, matched_map, strings)
-        rv = _eval_expr(right_n, data, matched_map, strings)
+        lv = _eval_expr(left_n, data, matched_map, strings, ctx)
+        rv = _eval_expr(right_n, data, matched_map, strings, ctx)
         if lv is None or rv is None:
             return False
         if cmp_op == "==":
