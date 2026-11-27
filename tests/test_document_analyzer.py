@@ -100,3 +100,60 @@ def test_lnk_hta_svg_smuggling_and_own_source_zero_fp() -> None:
     src_root = Path(__file__).resolve().parent.parent / "src" / "raksa_iocscan"
     for py_file in sorted(src_root.glob("*.py")):
         assert inspect_document(py_file.read_bytes(), filename=py_file.name, target_uri=f"file://{py_file.name}")[1] == []
+
+
+def _build_synthetic_ole2(entry_names: list[str], payload_bytes: bytes = b"") -> bytes:
+    """Build a minimal 4-sector (2048 B) CFBF OLE2 container cleanly in memory."""
+    sector_size = 512
+    # Header + Sector 0 (FAT) + Sector 1 (Directory: up to 4 x 128B entries) + Sector 2 (Data)
+    buf = bytearray(4 * sector_size)
+    buf[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    struct.pack_into("<HHHH", buf, 24, 0x003E, 0x0003, 0xFFFE, 9)  # v3, 512B sectors
+    struct.pack_into("<I", buf, 44, 1)  # 1 FAT sector
+    struct.pack_into("<I", buf, 48, 1)  # first directory sector = 1
+    struct.pack_into("<I", buf, 76, 0)  # DIFAT[0] = sector 0
+    for idx in range(1, 109):
+        struct.pack_into("<I", buf, 76 + idx * 4, 0xFFFFFFFF)
+
+    # Sector 0 FAT: [0]=FATSECT, [1]=ENDOFCHAIN, [2]=ENDOFCHAIN
+    fat_off = sector_size * 1
+    struct.pack_into("<III", buf, fat_off, 0xFFFFFFFD, 0xFFFFFFFE, 0xFFFFFFFE)
+    for i in range(3, 128):
+        struct.pack_into("<I", buf, fat_off + i * 4, 0xFFFFFFFF)
+
+    # Sector 1 Directory Entries (4 x 128 bytes)
+    dir_off = sector_size * 2
+    for idx, name in enumerate(entry_names[:4]):
+        ent = bytearray(128)
+        u16 = (name + "\x00").encode("utf-16le")
+        ent[: len(u16)] = u16
+        struct.pack_into("<H", ent, 64, len(u16))
+        ent[66] = 5 if name == "Root Entry" else (1 if name in ("Macros", "VBA") else 2)
+        struct.pack_into("<II", ent, 116, 2, len(payload_bytes))
+        buf[dir_off + idx * 128 : dir_off + (idx + 1) * 128] = ent
+
+    # Sector 2 stream bytes
+    if payload_bytes:
+        data_off = sector_size * 3
+        buf[data_off : data_off + min(len(payload_bytes), sector_size)] = payload_bytes[:sector_size]
+
+    return bytes(buf)
+
+
+def test_ole2_cfbf_clean_vs_vba_macro_and_dde() -> None:
+    clean_doc = _build_synthetic_ole2(["Root Entry", "WordDocument"], b"Quarterly status summary\n")
+    rep_clean, hits_clean = inspect_document(clean_doc, filename="clean.doc", target_uri="file://clean.doc")
+    assert rep_clean.doc_type == "ole2"
+    assert "WordDocument" in rep_clean.ole_streams
+    assert hits_clean == []
+
+    evil_doc = _build_synthetic_ole2(
+        ["Root Entry", "WordDocument", "Macros", "_VBA_PROJECT"],
+        b"Sub AutoOpen()\nEnd Sub\nDDEAUTO cmd /c whoami\n",
+    )
+    rep_evil, hits_evil = inspect_document(evil_doc, filename="macro.doc", target_uri="file://macro.doc")
+    assert rep_evil.doc_type == "ole2"
+    assert [f.rule_id for f in hits_evil] == ["IOC-207"]
+    assert any("ole2_macro_stream:" in ind for ind in rep_evil.indicators)
+    assert any("vba_trigger:AutoOpen" in ind for ind in rep_evil.indicators)
+    assert "ole2_dde_formula" in rep_evil.indicators

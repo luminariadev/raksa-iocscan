@@ -17,11 +17,17 @@ from .ioc_extractor import extract_strings
 from .schema import Finding, Severity
 
 OOXML_EXTENSIONS = frozenset({".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm", ".dotm", ".dotx"})
+OLE2_EXTENSIONS = frozenset({".doc", ".xls", ".ppt", ".msi", ".ole"})
 LNK_EXTENSIONS = frozenset({".lnk"})
 PDF_EXTENSIONS = frozenset({".pdf"})
 HTA_EXTENSIONS = frozenset({".hta"})
 SVG_EXTENSIONS = frozenset({".svg"})
-DOCUMENT_EXTENSIONS = OOXML_EXTENSIONS | LNK_EXTENSIONS | PDF_EXTENSIONS | HTA_EXTENSIONS | SVG_EXTENSIONS
+DOCUMENT_EXTENSIONS = (
+    OOXML_EXTENSIONS | OLE2_EXTENSIONS | LNK_EXTENSIONS | PDF_EXTENSIONS | HTA_EXTENSIONS | SVG_EXTENSIONS
+)
+
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_OLE2_MACRO_STREAM_HINTS = ("vba", "macros", "_vba_project", "thisdocument", "thisworkbook", "__srp_")
 
 _LNK_CLSID = b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00F"
 
@@ -66,6 +72,7 @@ class DocumentReport:
     indicators: list[str] = field(default_factory=list)
     external_links: list[str] = field(default_factory=list)
     lnk_metadata: dict[str, str] = field(default_factory=dict)
+    ole_streams: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,11 +80,12 @@ class DocumentReport:
             "indicators": self.indicators,
             "external_links": self.external_links,
             "lnk_metadata": self.lnk_metadata,
+            "ole_streams": self.ole_streams,
         }
 
 
 def is_document_filename(name: str) -> bool:
-    """Return True if filename matches Office OOXML, PDF, LNK, HTA, or SVG."""
+    """Return True if filename matches Office OOXML/OLE2, PDF, LNK, HTA, or SVG."""
     return Path(name).suffix.lower() in DOCUMENT_EXTENSIONS
 
 
@@ -87,12 +95,14 @@ def inspect_document(
     filename: str,
     target_uri: str,
 ) -> tuple[DocumentReport, list[Finding]]:
-    """Run static non-executing triage on OOXML, PDF, LNK, HTA, and SVG artifacts."""
+    """Run static non-executing triage on OOXML, OLE2, PDF, LNK, HTA, and SVG artifacts."""
     ext = Path(filename).suffix.lower()
     t_hash = _short_hash(target_uri)
 
     if ext in OOXML_EXTENSIONS:
         return _analyze_ooxml(data, filename, target_uri, t_hash)
+    if ext in OLE2_EXTENSIONS or data[:8] == _OLE2_MAGIC:
+        return _analyze_ole2(data, filename, target_uri, t_hash)
     if ext in PDF_EXTENSIONS or data.lstrip()[:5] == b"%PDF-":
         return _analyze_pdf(data, target_uri, t_hash)
     if ext in LNK_EXTENSIONS or (len(data) >= 20 and data[:4] == b"L\x00\x00\x00" and data[4:20] == _LNK_CLSID):
@@ -214,6 +224,111 @@ def _inspect_ooxml_rels(raw_xml: bytes, rep: DocumentReport) -> None:
         if is_risky_type or is_unc_or_file:
             rep.indicators.append(f"external_rel:{rel_type.rsplit('/', 1)[-1]}")
             rep.external_links.append(target)
+
+
+def _analyze_ole2(data: bytes, filename: str, target_uri: str, t_hash: str) -> tuple[DocumentReport, list[Finding]]:
+    """Bounded pure-Python CFBF header/FAT/directory parser for legacy Office OLE2 files."""
+    rep = DocumentReport(doc_type="ole2")
+    if len(data) < 512 or data[:8] != _OLE2_MAGIC:
+        return rep, []
+
+    sector_shift = struct.unpack("<H", data[30:32])[0]
+    if sector_shift < 9 or sector_shift > 12:
+        return rep, []
+    sector_size = 1 << sector_shift
+    first_dir_sect = struct.unpack("<I", data[48:52])[0]
+
+    fat_table = _read_ole2_fat(data, sector_size)
+    dir_bytes = _read_ole2_chain(data, first_dir_sect, sector_size, fat_table, max_sectors=256)
+    if not dir_bytes:
+        start_off = (first_dir_sect + 1) * sector_size
+        if start_off + sector_size <= len(data):
+            dir_bytes = data[start_off : start_off + sector_size]
+
+    has_macro_storage = False
+    for off in range(0, len(dir_bytes) - 127, 128):
+        entry = dir_bytes[off : off + 128]
+        obj_type = entry[66]
+        name_len = struct.unpack("<H", entry[64:66])[0]
+        if obj_type not in (1, 2, 5) or name_len < 2 or name_len > 64 or name_len % 2 != 0:
+            continue
+        raw_name = entry[: name_len - 2].decode("utf-16le", errors="ignore").strip("\x00 ")
+        clean_name = "".join(ch for ch in raw_name if ch.isprintable()).strip()
+        if not clean_name:
+            continue
+        if len(rep.ole_streams) < 128:
+            rep.ole_streams.append(clean_name)
+        low = clean_name.lower()
+        if low in _OLE2_MACRO_STREAM_HINTS or any(h in low for h in ("_vba_project", "__srp_", "autoopen")):
+            has_macro_storage = True
+            marker = f"ole2_macro_stream:{clean_name}"
+            if marker not in rep.indicators:
+                rep.indicators.append(marker)
+
+    bounded_strings = "\n".join(extract_strings(data[: min(len(data), 1024 * 1024)], min_len=4, max_strings=2000))
+    if _DDE_RE.search(bounded_strings):
+        rep.indicators.append("ole2_dde_formula")
+    if has_macro_storage:
+        low_strings = bounded_strings.lower()
+        for tok in _VBA_AUTOEXEC_TOKENS:
+            if tok.lower() in low_strings:
+                marker = f"vba_trigger:{tok}"
+                if marker not in rep.indicators:
+                    rep.indicators.append(marker)
+
+    if not rep.indicators:
+        return rep, []
+
+    finding = Finding(
+        id=f"ioc-207-ole2-{t_hash}",
+        rule_id="IOC-207",
+        module="static",
+        severity=Severity.HIGH,
+        title="Legacy OLE2 Office document embeds VBA macro storage or DDE trigger",
+        description=f"CFBF inspection of {filename!r} flagged: {', '.join(rep.indicators[:6])}.",
+        target=target_uri,
+        evidence={"indicators": rep.indicators, "ole_streams": rep.ole_streams[:32]},
+        remediation="Strip VBA macros or DDE links from legacy Office documents and open in an isolated viewer.",
+        mitre_d3fend="D3-FA",
+    )
+    return rep, [finding]
+
+
+def _read_ole2_fat(data: bytes, sector_size: int) -> list[int]:
+    fat_sids = [sid for sid in struct.unpack("<109I", data[76:512]) if sid < 0xFFFFFFFA]
+    table: list[int] = []
+    for sid in fat_sids[:64]:
+        off = (sid + 1) * sector_size
+        if off + sector_size > len(data):
+            break
+        cnt = sector_size // 4
+        table.extend(struct.unpack(f"<{cnt}I", data[off : off + sector_size]))
+    return table
+
+
+def _read_ole2_chain(
+    data: bytes,
+    start_sid: int,
+    sector_size: int,
+    fat_table: list[int],
+    *,
+    max_sectors: int = 256,
+) -> bytes:
+    out = bytearray()
+    visited: set[int] = set()
+    cur = start_sid
+    steps = 0
+    while cur < 0xFFFFFFFA and cur not in visited and steps < max_sectors:
+        visited.add(cur)
+        off = (cur + 1) * sector_size
+        if off + sector_size > len(data):
+            break
+        out.extend(data[off : off + sector_size])
+        steps += 1
+        if cur >= len(fat_table):
+            break
+        cur = fat_table[cur]
+    return bytes(out)
 
 
 def _decode_pdf_hex_names(data: bytes) -> bytes:
