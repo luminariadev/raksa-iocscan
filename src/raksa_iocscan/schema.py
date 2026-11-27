@@ -400,6 +400,16 @@ RULE_CATALOG: tuple[RuleInfo, ...] = (
         description="Bounded static decoding of Base64, UTF-16LE, zlib, or hex layers exposed YARA, IoC, or script threats inside obfuscated content.",
     ),
     RuleInfo(
+        rule_id="IOC-211",
+        title="PE Authenticode signature anomaly or unsigned/tampered Mach-O slice detected",
+        module="static",
+        default_severity=Severity.MEDIUM,
+        standard="MITRE ATT&CK T1553 / Code Signing",
+        mitre_d3fend="D3-BA",
+        mitre_technique="Binary Analysis",
+        description="PE security directory fails WIN_CERTIFICATE/PKCS#7 DER verification or uses weak MD5 digest, or a Mach-O slice exhibits missing/truncated signature or suspicious temporary dylib path.",
+    ),
+    RuleInfo(
         rule_id="IOC-301",
         title="Artifact embeds IPv4/IPv6 indicator matching malicious IoC feed",
         module="ioc",
@@ -468,6 +478,16 @@ RULE_CATALOG: tuple[RuleInfo, ...] = (
         mitre_d3fend="D3-FA",
         mitre_technique="File Analysis",
         description="Inspected archive member matched a malware indicator or exceeded safe nested archive depth.",
+    ),
+    RuleInfo(
+        rule_id="IOC-404",
+        title="7z or RAR archive embeds encrypted payload evasion, executable entry, or unsafe path",
+        module="archive",
+        default_severity=Severity.HIGH,
+        standard="NIST SP 800-83 / CWE-409",
+        mitre_d3fend="D3-FA",
+        mitre_technique="File Analysis",
+        description="7z or RAR container uses header/entry encryption to bypass static inspection or embeds dangerous executable payloads or traversal paths.",
     ),
     RuleInfo(
         rule_id="IOC-501",
