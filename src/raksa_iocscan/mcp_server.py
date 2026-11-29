@@ -63,6 +63,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
         },
         {
             "name": "iocscan_scan_path",
@@ -87,6 +93,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": True,
+            },
         },
         {
             "name": "iocscan_scan_yara",
@@ -104,6 +116,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "format": {"type": "string", "description": "Output format: json (default), sarif, table, markdown, or ndjson."},
                 },
                 "additionalProperties": False,
+            },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
             },
         },
         {
@@ -123,6 +141,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": True,
+            },
         },
         {
             "name": "iocscan_inspect_binary",
@@ -135,6 +159,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "entropy_threshold": {"type": "number", "description": "Shannon entropy threshold (default 7.3)."},
                 },
                 "additionalProperties": False,
+            },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
             },
         },
         {
@@ -151,6 +181,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
         },
         {
             "name": "iocscan_inspect_document",
@@ -162,6 +198,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "path": {"type": "string", "description": "Document, OLE2, PDF, LNK, HTA, or SVG file path to inspect."},
                 },
                 "additionalProperties": False,
+            },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
             },
         },
         {
@@ -177,6 +219,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
         },
         {
             "name": "iocscan_extract_iocs",
@@ -191,6 +239,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
         },
         {
             "name": "iocscan_verify_yara",
@@ -202,6 +256,12 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "rules_text": {"type": "string", "description": "Inline YARA rule source text."},
                 },
                 "additionalProperties": False,
+            },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
             },
         },
     ]

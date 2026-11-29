@@ -295,6 +295,15 @@ def test_mcp_stdio_lifecycle_all_10_tools(tmp_path) -> None:
 
     listed_tools = json.loads(lines[1])["result"]["tools"]
     assert len(listed_tools) == 10
+    for tool in listed_tools:
+        ann = tool["annotations"]
+        want_open = tool["name"] in {"iocscan_scan_path", "iocscan_check_hash"}
+        assert ann["readOnlyHint"] is True
+        assert ann["destructiveHint"] is False
+        assert ann["idempotentHint"] is True
+        assert ann["openWorldHint"] is want_open
+        for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            assert isinstance(ann[key], bool)
 
     list_rules_txt = _extract_text(lines[2])
     assert json.loads(list_rules_txt)["total"] == 3
