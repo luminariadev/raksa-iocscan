@@ -7,6 +7,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib)-2ea44f.svg)](pyproject.toml)
 [![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-4c1.svg)](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
 [![MCP](https://img.shields.io/badge/MCP-10%20tools-6f42c1.svg)](#mcp-server-integration-raksa-iocscan-mcp)
+[![M8ven Score](https://m8ven.ai/badge/mcp/luminariadev/raksa-iocscan)](https://m8ven.ai/mcp/luminariadev/raksa-iocscan)
 
 Fast, zero-mandatory-dependency Malware Defense & IoC Scanner written in Python (`Layer 5` of the Raksa Security Suite).
 
